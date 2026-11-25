@@ -1,0 +1,102 @@
+meta {
+  name: skyvote
+  type: http
+  seq: 2
+}
+
+post {
+  url: https://jslxlhxpwecrxjprhisx.supabase.co/rest/v1/submissions
+  body: json
+  auth: none
+}
+
+headers {
+  apikey: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpzbHhsaHhwd2VjcnhqcHJoaXN4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODY1ODY1MzIsImV4cCI6MjEwMjE2MjUzMn0.UDL98uwq_ltqP2NaXqUYrjL16ZC60J5aZ9ko5t4pu1U
+  Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpzbHhsaHhwd2VjcnhqcHJoaXN4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODY1ODY1MzIsImV4cCI6MjEwMjE2MjUzMn0.UDL98uwq_ltqP2NaXqUYrjL16ZC60J5aZ9ko5t4pu1U
+  Content-Type: application/json
+  Prefer: return=minimal
+}
+
+body:json {
+  {
+    "nama": "Booster 2",
+    "tanggal": "{{tanggal}}",
+    "survey_id": {{survey_id}},
+    "jenis_pegawai": "{{jenis_pegawai}}",
+    "departemen": "{{departemen}}",
+    "file_bukti": "{{file_bukti}}",
+    "file_bukti_2": ""
+  }
+}
+
+script:pre-request {
+  const axios = require("axios");
+  const fs = require("fs");
+  const path = require("path");
+
+  const supabaseUrl = "https://jslxlhxpwecrxjprhisx.supabase.co";
+  const anonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpzbHhsaHhwd2VjcnhqcHJoaXN4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODY1ODY1MzIsImV4cCI6MjEwMjE2MjUzMn0.UDL98uwq_ltqP2NaXqUYrjL16ZC60J5aZ9ko5t4pu1U";
+  const authHeaders = {
+    apikey: anonKey,
+    Authorization: `Bearer ${anonKey}`
+  };
+
+  const empRes = await axios.get(`${supabaseUrl}/rest/v1/employees?select=*&nama=eq.Booster%202&is_active=eq.true`, { headers: authHeaders });
+  if (empRes.data && empRes.data.length > 0) {
+    const emp = empRes.data[0];
+    bru.setVar("jenis_pegawai", emp.jenis_pegawai || "");
+    bru.setVar("departemen", emp.unit_kerja || "");
+  }
+
+  const srvRes = await axios.get(`${supabaseUrl}/rest/v1/surveys?select=*&status=eq.Aktif&tipe=eq.Eksternal`, { headers: authHeaders });
+  let surveyId = "";
+  if (srvRes.data && srvRes.data.length > 0) {
+    const activeSurvey = srvRes.data.find(s => s.is_default) || srvRes.data[0];
+    surveyId = activeSurvey.id;
+    bru.setVar("survey_id", surveyId);
+  }
+
+  // Ambil 1 foto acak dari vote/screenshot lalu upload ke Supabase Storage
+  const candidateDirs = [
+    path.resolve(bru.cwd(), "..", "vote", "screenshot"),
+    path.resolve(bru.cwd(), "vote", "screenshot"),
+    "C:\\Users\\ad\\OneDrive\\Dokumen\\ad\\MAGANG\\botskytrax\\vote\\screenshot"
+  ];
+  const screenshotDir = candidateDirs.find(d => fs.existsSync(d));
+  if (!screenshotDir) {
+    throw new Error("Folder vote/screenshot tidak ditemukan.");
+  }
+
+  const files = fs.readdirSync(screenshotDir).filter(f => /\.(jpe?g|png)$/i.test(f));
+  if (files.length > 0 && surveyId) {
+    const chosenFile = files[Math.floor(Math.random() * files.length)];
+    const fileBytes = fs.readFileSync(path.join(screenshotDir, chosenFile));
+    const ext = path.extname(chosenFile).toLowerCase();
+    const contentType = ext === ".png" ? "image/png" : "image/jpeg";
+    const objectPath = `${surveyId}/${Date.now()}-${Math.random().toString(16).slice(2, 6)}-${chosenFile}`;
+
+    await axios.post(`${supabaseUrl}/storage/v1/object/survey-bukti/${objectPath}`, fileBytes, {
+      headers: {
+        ...authHeaders,
+        "Content-Type": contentType,
+        "x-upsert": "false"
+      }
+    });
+
+    bru.setVar("file_bukti", objectPath);
+    bru.setVar("foto_lokal", chosenFile);
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  bru.setVar("tanggal", today);
+}
+
+script:post-response {
+  console.log("POST SkyVote:", new Date().toISOString(), res.status, bru.getVar("survey_id"), "| Foto:", bru.getVar("foto_lokal"), "->", bru.getVar("file_bukti"));
+}
+
+tests {
+  test("SkyVote Booster 2 berhasil tersimpan (201 Created)", function() {
+    expect(res.getStatus()).to.be.oneOf([200, 201, 204]);
+  });
+}

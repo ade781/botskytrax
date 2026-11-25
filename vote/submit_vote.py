@@ -14,6 +14,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 import requests
+from requests.adapters import HTTPAdapter
 
 try:
     from PIL import Image
@@ -32,11 +33,34 @@ SUPABASE_ANON_KEY = (
 )
 STORAGE_BUCKET = "survey-bukti"
 
-TARGET_NAMA = "Booster 6"
+TARGET_NAMA = "Booster 1"
 SCREENSHOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screenshot")
 MAX_IMAGE_DIMENSION = 1280
-JPEG_QUALITY = 65
+JPEG_QUALITY = 50
 MAX_WORKERS = 10               # Pengiriman paralel (10 jalur)
+
+
+_THREAD_LOCAL = threading.local()
+_SESSIONS_LOCK = threading.Lock()
+_ACTIVE_SESSIONS: List[requests.Session] = []
+
+
+def get_http_session(pool_maxsize: int = 32) -> requests.Session:
+    """Return a thread-local requests.Session with persistent HTTPS connection pooling."""
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=pool_maxsize, pool_maxsize=pool_maxsize)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        session.headers.update({
+            "apikey": SUPABASE_ANON_KEY,
+            "Authorization": f"Bearer {SUPABASE_ANON_KEY}",
+        })
+        _THREAD_LOCAL.session = session
+        with _SESSIONS_LOCK:
+            _ACTIVE_SESSIONS.append(session)
+    return session
 
 
 def get_supabase_headers(content_type: Optional[str] = None) -> Dict[str, str]:
@@ -53,7 +77,7 @@ def fetch_target_employee(nama: str = TARGET_NAMA) -> Dict[str, Any]:
     """Mengambil data pegawai target (misal: Booster 1) dari API SkyVote."""
     url = f"{SUPABASE_URL}/rest/v1/employees"
     params = {"select": "*", "nama": f"eq.{nama}", "is_active": "eq.true"}
-    res = requests.get(url, headers=get_supabase_headers(), params=params, timeout=15)
+    res = get_http_session().get(url, params=params, timeout=15)
     res.raise_for_status()
     data = res.json()
     if not data:
@@ -65,7 +89,7 @@ def fetch_active_external_survey() -> Dict[str, Any]:
     """Mengambil survei eksternal aktif (default) dari API SkyVote."""
     url = f"{SUPABASE_URL}/rest/v1/surveys"
     params = {"select": "*", "status": "eq.Aktif", "tipe": "eq.Eksternal"}
-    res = requests.get(url, headers=get_supabase_headers(), params=params, timeout=15)
+    res = get_http_session().get(url, params=params, timeout=15)
     res.raise_for_status()
     data = res.json()
     if not data:
@@ -130,7 +154,21 @@ def prepare_image_bytes(filepath: str) -> tuple[bytes, str, str]:
     return result
 
 
-def upload_bukti_to_storage(survey_id: int, filepath: str, suffix: str = "") -> str:
+def prewarm_image_cache(filepaths: List[str], max_workers: int = 4) -> None:
+    """Pre-compress all unique screenshots in parallel into RAM cache before upload starts."""
+    uncached = [fp for fp in dict.fromkeys(filepaths) if fp not in _IMAGE_CACHE]
+    if not uncached:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(uncached))) as ex:
+        list(ex.map(prepare_image_bytes, uncached))
+
+
+def upload_bukti_to_storage(
+    survey_id: int,
+    filepath: str,
+    suffix: str = "",
+    session: Optional[requests.Session] = None,
+) -> str:
     """Mengunggah 1 file screenshot ke Supabase Storage bucket 'survey-bukti'."""
     img_bytes, content_type, clean_name = prepare_image_bytes(filepath)
     timestamp_ms = int(time.time() * 1000)
@@ -138,10 +176,10 @@ def upload_bukti_to_storage(survey_id: int, filepath: str, suffix: str = "") -> 
     object_path = f"{survey_id}/{timestamp_ms}-{unique_tag}{suffix}-{clean_name}"
 
     upload_url = f"{SUPABASE_URL}/storage/v1/object/{STORAGE_BUCKET}/{object_path}"
-    headers = get_supabase_headers(content_type=content_type)
-    headers["x-upsert"] = "false"
+    http = session or get_http_session()
+    headers = {"Content-Type": content_type, "x-upsert": "false"}
 
-    res = requests.post(upload_url, headers=headers, data=img_bytes, timeout=20)
+    res = http.post(upload_url, headers=headers, data=img_bytes, timeout=20)
     if res.status_code not in (200, 201):
         raise RuntimeError(f"Gagal upload storage ({res.status_code}): {res.text}")
 
@@ -153,21 +191,23 @@ def submit_vote_bukti(
     survey: Dict[str, Any],
     file1_path: str,
     file2_path: Optional[str] = None,
-    tanggal: Optional[str] = None
+    tanggal: Optional[str] = None,
+    session: Optional[requests.Session] = None,
 ) -> Dict[str, Any]:
     """Upload bukti screenshot lalu simpan record submission ke tabel 'submissions'."""
     survey_id = survey["id"]
     tgl = tanggal or datetime.now().strftime("%Y-%m-%d")
+    http = session or get_http_session()
 
-    uploaded_1 = upload_bukti_to_storage(survey_id, file1_path)
+    uploaded_1 = upload_bukti_to_storage(survey_id, file1_path, session=http)
     uploaded_2 = ""
     if file2_path:
         try:
-            uploaded_2 = upload_bukti_to_storage(survey_id, file2_path, suffix="-2")
+            uploaded_2 = upload_bukti_to_storage(survey_id, file2_path, suffix="-2", session=http)
         except Exception:
             # Rollback file 1 jika file 2 gagal
             del_url = f"{SUPABASE_URL}/storage/v1/object/{STORAGE_BUCKET}/{uploaded_1}"
-            requests.delete(del_url, headers=get_supabase_headers(), timeout=10)
+            http.delete(del_url, timeout=10)
             raise
 
     payload = {
@@ -181,18 +221,16 @@ def submit_vote_bukti(
     }
 
     insert_url = f"{SUPABASE_URL}/rest/v1/submissions"
-    headers = get_supabase_headers(content_type="application/json")
     # Wajib return=minimal karena role anon hanya punya izin INSERT, bukan SELECT (RLS)
-    headers["Prefer"] = "return=minimal"
+    headers = {"Content-Type": "application/json", "Prefer": "return=minimal"}
 
-    res = requests.post(insert_url, headers=headers, json=payload, timeout=15)
+    res = http.post(insert_url, headers=headers, json=payload, timeout=15)
     if res.status_code not in (200, 201, 204):
         # Rollback file di storage jika insert gagal
         to_remove = [p for p in (uploaded_1, uploaded_2) if p]
         for p in to_remove:
-            requests.delete(
+            http.delete(
                 f"{SUPABASE_URL}/storage/v1/object/{STORAGE_BUCKET}/{p}",
-                headers=get_supabase_headers(),
                 timeout=10
             )
         raise RuntimeError(f"Gagal insert submission ({res.status_code}): {res.text}")
@@ -283,6 +321,8 @@ def main():
         print(f" Mengirim {target_count} bukti ({workers} jalur)...")
         print("-" * 42)
 
+        prewarm_image_cache(selected_files)
+
         start_time = time.time()
         sukses = 0
         gagal = 0
@@ -293,7 +333,12 @@ def main():
             nonlocal sukses, gagal, done_count
             fname = os.path.basename(filepath)
             try:
-                res = submit_vote_bukti(employee=employee, survey=survey, file1_path=filepath)
+                res = submit_vote_bukti(
+                    employee=employee,
+                    survey=survey,
+                    file1_path=filepath,
+                    session=get_http_session(pool_maxsize=max(32, workers)),
+                )
                 with lock:
                     done_count += 1
                     sukses += 1
