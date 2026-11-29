@@ -11,9 +11,13 @@ post {
 }
 
 headers {
+  User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36
   Origin: https://www.worldairportsurvey.com
   Referer: https://www.worldairportsurvey.com/Surveys/Airport/form.html
+  X-Requested-With: XMLHttpRequest
   Content-Type: application/x-www-form-urlencoded
+  X-Forwarded-For: {{random_ip}}
+  X-Real-IP: {{random_ip}}
 }
 
 body:form-urlencoded {
@@ -62,10 +66,20 @@ body:form-urlencoded {
 
 script:pre-request {
   const axios = require("axios");
+
+  // Generate 1 IPv4 acak per request (contoh range publik acak)
+  const octet1 = [36, 103, 114, 125, 180, 182, 202][Math.floor(Math.random() * 7)];
+  const randomIp = `${octet1}.${Math.floor(Math.random() * 254) + 1}.${Math.floor(Math.random() * 254) + 1}.${Math.floor(Math.random() * 254) + 1}`;
+  bru.setVar("random_ip", randomIp);
+
   const res = await axios.get("https://www.worldairportsurvey.com/Surveys/Airport/admin.php?method=csrfToken", {
     headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
       Origin: "https://www.worldairportsurvey.com",
-      Referer: "https://www.worldairportsurvey.com/Surveys/Airport/form.html"
+      Referer: "https://www.worldairportsurvey.com/Surveys/Airport/form.html",
+      "X-Requested-With": "XMLHttpRequest",
+      "X-Forwarded-For": randomIp,
+      "X-Real-IP": randomIp
     }
   });
   if (res.data && res.data.csrf_token) {
@@ -80,7 +94,7 @@ script:pre-request {
 
 script:post-response {
   const body = res.getBody();
-  console.log("POST Skytrax:", new Date().toISOString(), res.status, "validated:", body && body.validated);
+  console.log("POST Skytrax:", new Date().toISOString(), res.status, "IP:", bru.getVar("random_ip"), "validated:", body && body.validated);
 }
 
 tests {

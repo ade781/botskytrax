@@ -4,17 +4,25 @@ Target pengujian default: 'Booster 1' menggunakan gambar dari folder vote/screen
 """
 
 from datetime import datetime
+import argparse
 import concurrent.futures
 import io
 import mimetypes
 import os
 import random
+import sys
 import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional
 import requests
 from requests.adapters import HTTPAdapter
+
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+from proxy_guard import apply_proxy_to_session, verify_indonesian_ip
 
 try:
     from PIL import Image
@@ -34,6 +42,8 @@ SUPABASE_ANON_KEY = (
 STORAGE_BUCKET = "survey-bukti"
 
 TARGET_NAMA = "Booster 1"
+BOOSTER_SEQUENCE = [f"Booster {i}" for i in range(1, 11)]
+STAKEHOLDER_DAILY_LIMIT = 1000
 SCREENSHOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screenshot")
 MAX_IMAGE_DIMENSION = 1280
 JPEG_QUALITY = 50
@@ -50,6 +60,7 @@ def get_http_session(pool_maxsize: int = 32) -> requests.Session:
     session = getattr(_THREAD_LOCAL, "session", None)
     if session is None:
         session = requests.Session()
+        apply_proxy_to_session(session)
         adapter = HTTPAdapter(pool_connections=pool_maxsize, pool_maxsize=pool_maxsize)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
@@ -99,6 +110,66 @@ def fetch_active_external_survey() -> Dict[str, Any]:
         if item.get("is_default"):
             return item
     return data[0]
+
+
+class QuotaFullError(RuntimeError):
+    """Dilempar khusus ketika kuota harian pegawai sudah penuh (bukan error jaringan/server)."""
+
+
+def fetch_employee_day_count(survey_id: int, nama: str, tanggal: str) -> int:
+    """Ambil jumlah pengisian harian pegawai dari RPC employee_submission_count."""
+    url = f"{SUPABASE_URL}/rest/v1/rpc/employee_submission_count"
+    res = get_http_session().post(
+        url,
+        json={"p_survey_id": survey_id, "p_nama": nama, "p_tanggal": tanggal},
+        timeout=15,
+    )
+    res.raise_for_status()
+    return int(res.json() or 0)
+
+
+def fetch_employee_day_limit(employee: Dict[str, Any], survey: Dict[str, Any], tanggal: str) -> int:
+    """Menentukan batas kuota harian efektif (Stakeholder=1000, lainnya max_pengisian/RPC)."""
+    if (employee.get("jenis_pegawai") or "").strip() == "Stakeholder":
+        return STAKEHOLDER_DAILY_LIMIT
+    url = f"{SUPABASE_URL}/rest/v1/rpc/employee_day_limit"
+    res = get_http_session().post(
+        url,
+        json={"p_survey_id": survey["id"], "p_nama": employee["nama"], "p_tanggal": tanggal},
+        timeout=15,
+    )
+    res.raise_for_status()
+    rpc_limit = res.json()
+    base_limit = int(survey.get("max_pengisian") or 1)
+    return max(base_limit, int(rpc_limit)) if isinstance(rpc_limit, (int, float)) else base_limit
+
+
+def get_booster_candidates(start_nama: str, auto_switch: bool = True) -> List[str]:
+    """Menghasilkan daftar kandidat target (misal Booster 1 -> Booster 2 -> ... -> Booster 10)."""
+    if not auto_switch:
+        return [start_nama]
+    if start_nama in BOOSTER_SEQUENCE:
+        idx = BOOSTER_SEQUENCE.index(start_nama)
+        return BOOSTER_SEQUENCE[idx:]
+    return [start_nama]
+
+
+def resolve_available_target(
+    start_nama: str,
+    survey: Dict[str, Any],
+    tanggal: str,
+    auto_switch: bool = True,
+) -> tuple[Dict[str, Any], int, int]:
+    """Mencari target yang kuotanya belum penuh; pindah ke Booster berikutnya hanya jika penuh."""
+    candidates = get_booster_candidates(start_nama, auto_switch=auto_switch)
+    for nama in candidates:
+        emp = fetch_target_employee(nama)
+        count = fetch_employee_day_count(survey["id"], emp["nama"], tanggal)
+        limit = fetch_employee_day_limit(emp, survey, tanggal)
+        if count < limit:
+            return emp, count, limit
+        print(f"[KUOTA PENUH] {emp['nama']}: {count}/{limit} -> pindah ke target berikutnya...")
+    raise QuotaFullError(f"Kuota penuh untuk semua target ({', '.join(candidates)}).")
 
 
 def list_screenshots(folder: str = SCREENSHOT_DIR) -> List[str]:
@@ -233,6 +304,11 @@ def submit_vote_bukti(
                 f"{SUPABASE_URL}/storage/v1/object/{STORAGE_BUCKET}/{p}",
                 timeout=10
             )
+        err_lower = res.text.lower()
+        if res.status_code in (400, 403, 409) and any(
+            kw in err_lower for kw in ("penuh", "kuota", "limit", "maksimal", "melebihi")
+        ):
+            raise QuotaFullError(f"Kuota target penuh ({res.status_code}): {res.text}")
         raise RuntimeError(f"Gagal insert submission ({res.status_code}): {res.text}")
 
     return {
@@ -258,27 +334,161 @@ def build_randomized_screenshot_queue(screenshots: List[str], count: int) -> Lis
     return queue[:count]
 
 
+def run_vote_batch(
+    target_nama: str,
+    survey: Dict[str, Any],
+    screenshots: List[str],
+    target_count: int,
+    workers: int,
+    allow_non_id: bool = False,
+    auto_switch: bool = True,
+) -> Dict[str, int]:
+    """Jalankan batch upload & submit SkyVote dengan IP Guard dan auto-switch saat kuota penuh."""
+    ip_info = verify_indonesian_ip(allow_non_id=allow_non_id)
+    print(f"[IP GUARD] OK -> {ip_info.get('ip')} ({ip_info.get('country')} - {ip_info.get('city')})")
+
+    tgl = datetime.now().strftime("%Y-%m-%d")
+    selected_files = build_randomized_screenshot_queue(screenshots, target_count)
+    prewarm_image_cache(selected_files)
+
+    start_time = time.time()
+    sukses = 0
+    gagal = 0
+    done_count = 0
+    file_cursor = 0
+    current_target = target_nama
+
+    while file_cursor < target_count:
+        employee, current_count, daily_limit = resolve_available_target(
+            current_target, survey, tgl, auto_switch=auto_switch
+        )
+        current_target = employee["nama"]
+        remaining_quota = max(0, daily_limit - current_count)
+        remaining_needed = target_count - file_cursor
+        chunk_size = min(remaining_needed, remaining_quota)
+        chunk_files = selected_files[file_cursor: file_cursor + chunk_size]
+        file_cursor += chunk_size
+
+        print("-" * 42)
+        print(f" Target  : {current_target} (Kuota: {current_count}/{daily_limit}, Sisa: {remaining_quota})")
+        print(f" Mengirim {len(chunk_files)} bukti ({workers} jalur)...")
+        print("-" * 42)
+
+        lock = threading.Lock()
+        hit_quota_full = False
+
+        def worker(filepath: str):
+            nonlocal sukses, gagal, done_count, hit_quota_full
+            fname = os.path.basename(filepath)
+            try:
+                res = submit_vote_bukti(
+                    employee=employee,
+                    survey=survey,
+                    file1_path=filepath,
+                    tanggal=tgl,
+                    session=get_http_session(pool_maxsize=max(32, workers)),
+                )
+                with lock:
+                    done_count += 1
+                    sukses += 1
+                    print(f"[{done_count}/{target_count}] OK ({current_target}) | {fname}")
+                    print(f"       -> {res['file_bukti']}")
+            except QuotaFullError as qe:
+                with lock:
+                    done_count += 1
+                    gagal += 1
+                    hit_quota_full = True
+                    print(f"[{done_count}/{target_count}] PENUH ({current_target}) | {fname}")
+                    print(f"       -> {qe}")
+            except Exception as e:
+                with lock:
+                    done_count += 1
+                    gagal += 1
+                    print(f"[{done_count}/{target_count}] GAGAL ({current_target}) | {fname}")
+                    print(f"       -> {e}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(worker, fp) for fp in chunk_files]
+            concurrent.futures.wait(futures)
+
+        if file_cursor < target_count or hit_quota_full:
+            if not auto_switch:
+                break
+            next_candidates = get_booster_candidates(current_target, auto_switch=True)
+            if len(next_candidates) > 1:
+                current_target = next_candidates[1]
+            else:
+                break
+
+    durasi = round(time.time() - start_time, 2)
+    print("=" * 42)
+    print(f" Selesai  : {durasi} detik")
+    print(f" Berhasil : {sukses}/{target_count}")
+    print(f" Gagal    : {gagal}")
+    print("=" * 42 + "\n")
+    return {"sukses": sukses, "gagal": gagal, "total": target_count}
+
+
 def main():
-    title = f"SKYVOTE TEST SUBMITTER ({TARGET_NAMA.upper()})"
+    parser = argparse.ArgumentParser(description="SkyVote Submitter")
+    parser.add_argument("--count", type=int, choices=[10, 100, 1000], help="Jumlah vote non-interaktif (10/100/1000)")
+    parser.add_argument("--target", type=str, default=TARGET_NAMA, help="Nama target awal (default: Booster 1)")
+    parser.add_argument("--no-auto-switch", action="store_true", help="Matikan pindah otomatis ke Booster berikutnya saat penuh")
+    parser.add_argument("--yes", action="store_true", help="Lewati konfirmasi interaktif")
+    parser.add_argument("--allow-non-id", action="store_true", help="Izinkan IP non-Indonesia (hanya untuk tes)")
+    args = parser.parse_args()
+
+    auto_switch = not args.no_auto_switch
+    target_nama = (args.target or TARGET_NAMA).strip()
+
+    title = f"SKYVOTE TEST SUBMITTER ({target_nama.upper()})"
     banner_width = max(42, len(title) + 6)
     print("=" * banner_width)
     print(title.center(banner_width))
     print("=" * banner_width)
 
+    try:
+        ip_info = verify_indonesian_ip(allow_non_id=args.allow_non_id)
+        print(f"[IP GUARD] Terverifikasi: {ip_info.get('ip')} ({ip_info.get('country')} - {ip_info.get('city')})")
+    except Exception as e:
+        print(f"[!] {e}")
+        sys.exit(2)
+
     screenshots = list_screenshots()
     if not screenshots:
         print(f"[!] Tidak ada gambar ditemukan di:\n    {SCREENSHOT_DIR}")
-        return
+        sys.exit(1)
 
     try:
-        employee = fetch_target_employee(TARGET_NAMA)
+        tgl = datetime.now().strftime("%Y-%m-%d")
         survey = fetch_active_external_survey()
+        employee, current_count, daily_limit = resolve_available_target(
+            target_nama, survey, tgl, auto_switch=auto_switch
+        )
     except Exception as e:
         print(f"[!] Gagal mengambil data awal: {e}")
+        sys.exit(1)
+
+    if args.count is not None:
+        workers = 25 if args.count >= 1000 else MAX_WORKERS
+        if not args.yes:
+            confirm = input(f" Kirim {args.count}x Vote mulai dari {employee['nama']}? (gas/batal): ").strip().lower()
+            if confirm != "gas":
+                print("\n[BATAL] Pengiriman dibatalkan.\n")
+                return
+        run_vote_batch(
+            target_nama=employee["nama"],
+            survey=survey,
+            screenshots=screenshots,
+            target_count=args.count,
+            workers=workers,
+            allow_non_id=args.allow_non_id,
+            auto_switch=auto_switch,
+        )
         return
 
     while True:
-        print(f" Target : {employee['nama']} ({employee.get('unit_kerja')})")
+        print(f" Target : {employee['nama']} ({employee.get('unit_kerja')}) [{current_count}/{daily_limit}]")
         print(f" Survei : {survey['nama']}")
         print("-" * 42)
         print(" [1] 10x Vote   (10 threads)")
@@ -317,50 +527,18 @@ def main():
             print("\n[BATAL] Pengiriman dibatalkan.\n")
             continue
 
-        print("-" * 42)
-        print(f" Mengirim {target_count} bukti ({workers} jalur)...")
-        print("-" * 42)
-
-        prewarm_image_cache(selected_files)
-
-        start_time = time.time()
-        sukses = 0
-        gagal = 0
-        done_count = 0
-        lock = threading.Lock()
-
-        def worker(filepath: str):
-            nonlocal sukses, gagal, done_count
-            fname = os.path.basename(filepath)
-            try:
-                res = submit_vote_bukti(
-                    employee=employee,
-                    survey=survey,
-                    file1_path=filepath,
-                    session=get_http_session(pool_maxsize=max(32, workers)),
-                )
-                with lock:
-                    done_count += 1
-                    sukses += 1
-                    print(f"[{done_count}/{target_count}] OK | {fname}")
-                    print(f"       -> {res['file_bukti']}")
-            except Exception as e:
-                with lock:
-                    done_count += 1
-                    gagal += 1
-                    print(f"[{done_count}/{target_count}] GAGAL | {fname}")
-                    print(f"       -> {e}")
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(worker, fp) for fp in selected_files]
-            concurrent.futures.wait(futures)
-
-        durasi = round(time.time() - start_time, 2)
-        print("=" * 42)
-        print(f" Selesai  : {durasi} detik")
-        print(f" Berhasil : {sukses}/{target_count}")
-        print(f" Gagal    : {gagal}")
-        print("=" * 42 + "\n")
+        run_vote_batch(
+            target_nama=employee["nama"],
+            survey=survey,
+            screenshots=screenshots,
+            target_count=target_count,
+            workers=workers,
+            allow_non_id=args.allow_non_id,
+            auto_switch=auto_switch,
+        )
+        employee, current_count, daily_limit = resolve_available_target(
+            target_nama, survey, datetime.now().strftime("%Y-%m-%d"), auto_switch=auto_switch
+        )
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ logging terstruktur, dan penanganan error per item.
 """
 
 from datetime import datetime
+import argparse
 import concurrent.futures
 import json
 import logging
@@ -20,6 +21,13 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import requests
+from requests.adapters import HTTPAdapter
+
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+from proxy_guard import apply_proxy_to_session, verify_indonesian_ip
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -282,6 +290,38 @@ SERVER_VALIDATION_FIELDS = (
 # Konfigurasi Logging
 logger = logging.getLogger("SkytraxSurvey")
 
+_THREAD_LOCAL = threading.local()
+_SESSIONS_LOCK = threading.Lock()
+_ACTIVE_SESSIONS: List[requests.Session] = []
+
+
+def get_thread_http_session(pool_maxsize: int = 32) -> requests.Session:
+    """Mengembalikan Session thread-local dengan HTTPS connection pooling (Keep-Alive)."""
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        apply_proxy_to_session(session)
+        adapter = HTTPAdapter(pool_connections=pool_maxsize, pool_maxsize=pool_maxsize)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _THREAD_LOCAL.session = session
+        with _SESSIONS_LOCK:
+            _ACTIVE_SESSIONS.append(session)
+    return session
+
+
+def close_all_http_sessions() -> None:
+    """Menutup seluruh session thread-local setelah batch selesai."""
+    with _SESSIONS_LOCK:
+        for sess in _ACTIVE_SESSIONS:
+            try:
+                sess.close()
+            except Exception:
+                pass
+        _ACTIVE_SESSIONS.clear()
+    if hasattr(_THREAD_LOCAL, "session"):
+        delattr(_THREAD_LOCAL, "session")
+
 
 def setup_logger(log_to_file: bool = True, log_filename: str = DEFAULT_LOG_FILE, verbose: bool = True):
     """Mengatur konfigurasi logger untuk konsol dan file."""
@@ -399,7 +439,7 @@ def fetch_csrf_token(
     session: requests.Session,
     csrf_url: str,
     headers: Dict[str, str],
-    timeout: int = 15
+    timeout: Any = (5, 10)
 ) -> Tuple[str, str]:
     """Mengambil CSRF token dan cookie session (PHPSESSID) dari server."""
     res_csrf = session.get(csrf_url, headers=headers, timeout=timeout)
@@ -487,7 +527,7 @@ def submit_single_survey_request(
     session: Optional[requests.Session] = None,
     headers: Optional[Dict[str, str]] = None,
     custom_fields: Optional[Dict[str, str]] = None,
-    timeout: int = 15
+    timeout: Any = (5, 10)
 ) -> Dict[str, Any]:
     """Eksekusi 1 pengiriman survei (ambil CSRF token -> kirim payload -> validasi JSON)."""
     if not validate_email_format(email):
@@ -498,7 +538,7 @@ def submit_single_survey_request(
             "error": "Format email tidak valid."
         }
 
-    sess = session if session is not None else requests.Session()
+    sess = session if session is not None else apply_proxy_to_session(requests.Session())
     req_headers = headers if headers is not None else get_default_headers(base_url)
 
     csrf_url = f"{base_url.rstrip('/')}{DEFAULT_CSRF_PATH}"
@@ -598,7 +638,9 @@ def batch_process_surveys(
     success_count = 0
     failed_count = 0
     failed_items: List[Dict[str, str]] = []
-    shared_session = requests.Session() if not fresh_session_per_item else None
+    shared_session = apply_proxy_to_session(requests.Session()) if not fresh_session_per_item else None
+    batch_headers = get_default_headers(base_url)
+    pool_size = max(32, max_workers + 4)
     print_lock = threading.Lock()
     completed_counter = 0
 
@@ -615,11 +657,16 @@ def batch_process_surveys(
 
     def worker_submit(idx_original: int, email: str) -> Dict[str, Any]:
         nonlocal success_count, failed_count, completed_counter
-        current_session = requests.Session() if fresh_session_per_item else shared_session
+        if fresh_session_per_item:
+            current_session = get_thread_http_session(pool_maxsize=pool_size)
+            current_session.cookies.clear()
+        else:
+            current_session = shared_session
         result = submit_single_survey_request(
             email=email,
             base_url=base_url,
-            session=current_session
+            session=current_session,
+            headers=batch_headers
         )
         result["index"] = idx_original
 
@@ -666,18 +713,24 @@ def batch_process_surveys(
         return result
 
     # Eksekusi paralel jika max_workers > 1
-    if max_workers > 1 and len(valid_unique) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(worker_submit, idx, email)
-                for idx, email in enumerate(valid_unique, start=1)
-            ]
-            concurrent.futures.wait(futures)
-    else:
-        for idx, email in enumerate(valid_unique, start=1):
-            worker_submit(idx, email)
-            if delay_between_requests > 0 and idx < len(valid_unique):
-                time.sleep(delay_between_requests)
+    try:
+        if max_workers > 1 and len(valid_unique) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    executor.submit(worker_submit, idx, email)
+                    for idx, email in enumerate(valid_unique, start=1)
+                ]
+                concurrent.futures.wait(futures)
+        else:
+            for idx, email in enumerate(valid_unique, start=1):
+                worker_submit(idx, email)
+                if delay_between_requests > 0 and idx < len(valid_unique):
+                    time.sleep(delay_between_requests)
+    finally:
+        if fresh_session_per_item:
+            close_all_http_sessions()
+        elif shared_session is not None:
+            shared_session.close()
 
     elapsed_time = round(time.time() - start_time, 2)
     success_rate = round((success_count / len(valid_unique) * 100), 2) if valid_unique else 0.0
@@ -1085,9 +1138,14 @@ def execute_menu_mode(
     shuffle_queue: bool,
     mode_label: str,
     max_workers: int = MAX_WORKERS,
-    require_matrix_auth: bool = False
+    require_matrix_auth: bool = False,
+    auto_confirm: bool = False,
+    allow_non_id: bool = False,
 ) -> Dict[str, Any]:
     """Menjalankan mode 10x, 100x, atau 1000x dengan validasi & UI widescreen 80 kolom."""
+    ip_info = verify_indonesian_ip(allow_non_id=allow_non_id)
+    print(f" {GREEN}[IP GUARD] OK -> {ip_info.get('ip')} ({ip_info.get('country')} - {ip_info.get('city')}){RESET}")
+
     next_idx = progress.get("next_index", 0)
     total_available = len(all_emails)
 
@@ -1130,10 +1188,11 @@ def execute_menu_mode(
             print(box_line(f"   {DIM}... (+{len(selected_bases) - 5} email lainnya dalam antrean){RESET}", UI_WIDTH, CYAN))
     print(box_bottom(UI_WIDTH, CYAN))
 
-    confirm = input(f"\n {BOLD}{GREEN}root@Ade7asli:~#{RESET} Eksekusi misi sekarang? ({GREEN}gas{RESET}/{RED}batal{RESET}): ").strip().lower()
-    if confirm != "gas":
-        print(f"\n {YELLOW}[BATAL] Eksekusi dibatalkan. Progress tidak berubah.{RESET}\n")
-        return progress
+    if not auto_confirm:
+        confirm = input(f"\n {BOLD}{GREEN}root@Ade7asli:~#{RESET} Eksekusi misi sekarang? ({GREEN}gas{RESET}/{RED}batal{RESET}): ").strip().lower()
+        if confirm != "gas":
+            print(f"\n {YELLOW}[BATAL] Eksekusi dibatalkan. Progress tidak berubah.{RESET}\n")
+            return progress
 
     vote_queue = prepare_vote_queue(
         base_emails=selected_bases,
@@ -1340,9 +1399,40 @@ def print_welcome_banner():
 
 
 def main():
-    """Menampilkan menu utama interaktif widescreen (80 kolom) ala hacker."""
+    """Menampilkan menu utama interaktif widescreen (80 kolom) ala hacker, atau mode CLI non-interaktif."""
+    parser = argparse.ArgumentParser(description="Skytrax Survey Submitter")
+    parser.add_argument("--mode", type=int, choices=[10, 100, 1000], help="Mode non-interaktif (10, 100, atau 1000 votes)")
+    parser.add_argument("--yes", action="store_true", help="Lewati konfirmasi interaktif")
+    parser.add_argument("--allow-non-id", action="store_true", help="Izinkan IP non-Indonesia (hanya untuk tes)")
+    args = parser.parse_args()
+
     all_emails = load_emails_from_file(EMAIL_SOURCE_FILE)
     progress = load_progress()
+
+    if args.mode is not None:
+        if args.mode == 10:
+            base_email_count, shuffle_queue, mode_label, workers = 1, False, "10x Vote", 10
+        elif args.mode == 100:
+            base_email_count, shuffle_queue, mode_label, workers = 10, True, "100x Vote", 10
+        else:
+            base_email_count, shuffle_queue, mode_label, workers = 100, True, "1000x Vote [HEAVY]", 25
+        try:
+            execute_menu_mode(
+                all_emails=all_emails,
+                progress=progress,
+                base_email_count=base_email_count,
+                shuffle_queue=shuffle_queue,
+                mode_label=mode_label,
+                max_workers=workers,
+                require_matrix_auth=False,
+                auto_confirm=args.yes,
+                allow_non_id=args.allow_non_id,
+            )
+        except Exception as exc:
+            print(f"\n {RED}[!] {exc}{RESET}\n")
+            sys.exit(2)
+        return
+
     run_boot_sequence(len(all_emails))
 
     while True:
