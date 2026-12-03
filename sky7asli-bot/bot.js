@@ -262,13 +262,13 @@ function spawnPythonTask({ kind, label, scriptRelPath, args, chatId }) {
     const heartbeat = setInterval(() => {
       if (!activeJob || activeJob.child !== child) return;
       const elapsed = Math.round((Date.now() - startedAt) / 1000);
-      const tail = stripAnsi(stdoutBuf).trim().split('\n').slice(-6).join('\n');
+      const tail = stripAnsi(stdoutBuf).trim().split('\n').slice(kind === 'trax' ? -10 : -6).join('\n');
       editText(
         chatId,
         statusMsg.message_id,
         `[${label}] Berjalan (${elapsed}s)...\n\n${tail || 'Menunggu output...'}`
       );
-    }, 10000);
+    }, 5000);
 
     child.on('error', async (err) => {
       clearInterval(heartbeat);
@@ -289,13 +289,20 @@ function spawnPythonTask({ kind, label, scriptRelPath, args, chatId }) {
         return;
       }
 
-      const tail = stripAnsi(stdoutBuf).trim().split('\n').slice(-18).join('\n');
+      const cleanOut = stripAnsi(stdoutBuf).trim();
+      const tail = kind === 'trax'
+        ? (cleanOut.length > 3600 ? cleanOut.slice(-3600) : cleanOut)
+        : cleanOut.split('\n').slice(-18).join('\n');
       const errTail = stripAnsi(stderrBuf).trim().split('\n').slice(-6).join('\n');
       const header = code === 0
         ? `[${label}] SELESAI (${elapsed}s)`
         : `[${label}] GAGAL (exit ${code}, ${elapsed}s)`;
       const body = [header, tail, errTail ? `STDERR:\n${errTail}` : ''].filter(Boolean).join('\n\n');
-      await sendText(chatId, body);
+      if (kind === 'trax') {
+        await editText(chatId, statusMsg.message_id, body);
+      } else {
+        await sendText(chatId, body);
+      }
       resolve();
     });
   });
@@ -583,7 +590,7 @@ async function handleMessage(msg) {
       kind: 'trax',
       label: `Skytrax ${count}x`,
       scriptRelPath: path.join('trax', 'submit_survey.py'),
-      args: ['--mode', String(count), '--yes', '--allow-non-id'],
+      args: ['--mode', String(count), '--yes', '--allow-non-id', '--tg'],
       chatId,
     }).catch((err) => console.error('[trax error]', err.message));
     return;
@@ -679,7 +686,7 @@ async function handleCallbackQuery(cb) {
         kind: 'trax',
         label: `Skytrax ${count}x`,
         scriptRelPath: path.join('trax', 'submit_survey.py'),
-        args: ['--mode', String(count), '--yes', '--allow-non-id'],
+        args: ['--mode', String(count), '--yes', '--allow-non-id', '--tg'],
         chatId,
       }).catch((err) => console.error('[trax error]', err.message));
     }

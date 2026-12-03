@@ -670,7 +670,8 @@ def batch_process_surveys(
     log_filename: str = DEFAULT_LOG_FILE,
     verbose_log: bool = False,
     max_workers: int = MAX_WORKERS,
-    mode_label: str = "SURVEY_BATCH"
+    mode_label: str = "SURVEY_BATCH",
+    tg_mode: bool = False
 ) -> Dict[str, Any]:
     """Memproses daftar email secara batch dengan pemrosesan paralel (multithreading)."""
     setup_logger(log_to_file=log_to_file, log_filename=log_filename, verbose=verbose_log)
@@ -702,16 +703,19 @@ def batch_process_surveys(
     print_lock = threading.Lock()
     completed_counter = 0
 
-    print()
-    print(v3_box_top(C_GRAY))
-    print(
-        v3_box_row(
-            f"{C_RED}[LIVE STREAM]{C_RESET} {C_WHITE}{mode_label.upper()}{C_RESET}  {C_GRAY}//  {len(valid_unique)} VOTES ({max_workers} THREADS){C_RESET}",
-            C_GRAY,
-            align="center",
+    if tg_mode:
+        print(f"Mulai {mode_label} ({len(valid_unique)} votes, {max_workers} threads)")
+    else:
+        print()
+        print(v3_box_top(C_GRAY))
+        print(
+            v3_box_row(
+                f"{C_RED}[LIVE STREAM]{C_RESET} {C_WHITE}{mode_label.upper()}{C_RESET}  {C_GRAY}//  {len(valid_unique)} VOTES ({max_workers} THREADS){C_RESET}",
+                C_GRAY,
+                align="center",
+            )
         )
-    )
-    print(v3_box_bottom(C_GRAY))
+        print(v3_box_bottom(C_GRAY))
 
     def worker_submit(idx_original: int, email: str) -> Dict[str, Any]:
         nonlocal success_count, failed_count, completed_counter
@@ -739,34 +743,45 @@ def batch_process_surveys(
             if result.get("success"):
                 success_count += 1
                 auto_id = str(result.get("auto_id", "-"))
+                csrf_tok = str(result.get("csrf_token", "-"))
                 f31_val = result.get("f31", "-")
                 f32_val = result.get("f32", "-")
                 f6_val = result.get("f6", "-")
 
                 logger.info(
-                    f"  -> [BERHASIL] | AutoID: {auto_id} | "
+                    f"  -> [BERHASIL] | AutoID: {auto_id} | CSRF: {csrf_tok} | "
                     f"f32: {f32_val} | f6: {f6_val} | f31: \"{f31_val}\""
                 )
-                print(
-                    f"  {C_GRAY}[{C_WHITE}{current_num:03d}/{total_valid:03d}{C_GRAY}]{C_RESET} "
-                    f"{C_GRAY}[{C_TEXT}{ts}{C_GRAY}]{C_RESET} "
-                    f"{C_GRAY}[{C_WHITE}{email_col:<24}{C_GRAY}]{C_RESET} "
-                    f"{C_GRAY}[{C_AMBER}ID:{auto_id:<6}{C_GRAY}]{C_RESET} "
-                    f"{C_AMBER}[CONFIRMED]{C_RESET}"
-                )
+                if tg_mode:
+                    cp_step = 5 if total_valid <= 10 else (10 if total_valid <= 100 else 100)
+                    if current_num % cp_step == 0 or current_num == total_valid:
+                        print(f"[{current_num}/{total_valid}] OK | ID: {auto_id} | CSRF: {csrf_tok}")
+                else:
+                    print(
+                        f"  {C_GRAY}[{C_WHITE}{current_num:03d}/{total_valid:03d}{C_GRAY}]{C_RESET} "
+                        f"{C_GRAY}[{C_TEXT}{ts}{C_GRAY}]{C_RESET} "
+                        f"{C_GRAY}[{C_WHITE}{email_col:<24}{C_GRAY}]{C_RESET} "
+                        f"{C_GRAY}[{C_AMBER}ID:{auto_id:<6}{C_GRAY}]{C_RESET} "
+                        f"{C_AMBER}[CONFIRMED]{C_RESET}"
+                    )
             else:
                 failed_count += 1
                 err_msg = result.get("error", "Unknown error")
                 status_code = str(result.get("status", "ERR"))
                 failed_items.append({"email": email, "error": err_msg})
                 logger.error(f"  -> [GAGAL] [{status_code}] | {err_msg}")
-                print(
-                    f"  {C_GRAY}[{C_WHITE}{current_num:03d}/{total_valid:03d}{C_GRAY}]{C_RESET} "
-                    f"{C_GRAY}[{C_TEXT}{ts}{C_GRAY}]{C_RESET} "
-                    f"{C_GRAY}[{C_WHITE}{email_col:<24}{C_GRAY}]{C_RESET} "
-                    f"{C_GRAY}[{C_RED}ERR:{status_code:<5}{C_GRAY}]{C_RESET} "
-                    f"{C_RED}[FAILED]{C_RESET}"
-                )
+                if tg_mode:
+                    cp_step = 5 if total_valid <= 10 else (10 if total_valid <= 100 else 100)
+                    if current_num % cp_step == 0 or current_num == total_valid:
+                        print(f"[{current_num}/{total_valid}] GAGAL ({status_code}) | {err_msg[:50]}")
+                else:
+                    print(
+                        f"  {C_GRAY}[{C_WHITE}{current_num:03d}/{total_valid:03d}{C_GRAY}]{C_RESET} "
+                        f"{C_GRAY}[{C_TEXT}{ts}{C_GRAY}]{C_RESET} "
+                        f"{C_GRAY}[{C_WHITE}{email_col:<24}{C_GRAY}]{C_RESET} "
+                        f"{C_GRAY}[{C_RED}ERR:{status_code:<5}{C_GRAY}]{C_RESET} "
+                        f"{C_RED}[FAILED]{C_RESET}"
+                    )
 
         return result
 
@@ -1199,10 +1214,12 @@ def execute_menu_mode(
     require_matrix_auth: bool = False,
     auto_confirm: bool = False,
     allow_non_id: bool = False,
+    tg_mode: bool = False,
 ) -> Dict[str, Any]:
     """Menjalankan mode 10x, 100x, atau 1000x dengan validasi & UI widescreen 80 kolom."""
     ip_info = verify_indonesian_ip(allow_non_id=allow_non_id)
-    print(f" {GREEN}[IP GUARD] OK -> {ip_info.get('ip')} ({ip_info.get('country')} - {ip_info.get('city')}){RESET}")
+    if not tg_mode:
+        print(f" {GREEN}[IP GUARD] OK -> {ip_info.get('ip')} ({ip_info.get('country')} - {ip_info.get('city')}){RESET}")
 
     next_idx = progress.get("next_index", 0)
     total_available = len(all_emails)
@@ -1227,26 +1244,27 @@ def execute_menu_mode(
         if not verify_1000x_matrix():
             return progress
 
-    # Stage 4 (v2): Pre-flight & loading 1.5 detik
-    run_preflight_and_loading(mode_label)
+    if not tg_mode:
+        # Stage 4 (v2): Pre-flight & loading 1.5 detik
+        run_preflight_and_loading(mode_label)
 
-    print(box_top(UI_WIDTH, CYAN))
-    print(box_line(f"{BOLD}{CYAN}>> PRE-FLIGHT MISSION BRIEFING :: {mode_label.upper()} <<{RESET}", UI_WIDTH, CYAN, align="center"))
-    print(box_sep(UI_WIDTH, CYAN))
-    print(box_line(f" {DIM}TARGET VOTES :{RESET} {BOLD}{GREEN}{total_votes} votes{RESET}    {DIM}│  WORKERS :{RESET} {BOLD}{CYAN}{max_workers} parallel threads{RESET}", UI_WIDTH, CYAN))
-    if len(selected_bases) == 1:
-        print(box_line(f" {DIM}SOURCE NODE  :{RESET} Baris {start_line} -> {WHITE}{selected_bases[0]}{RESET}", UI_WIDTH, CYAN))
-    else:
-        print(box_line(f" {DIM}SOURCE RANGE :{RESET} Baris {start_line} s/d {end_line} ({len(selected_bases)} base emails)", UI_WIDTH, CYAN))
-        print(box_thin_sep(UI_WIDTH, CYAN))
-        preview_list = selected_bases[:5]
-        for i, em in enumerate(preview_list, start=start_line):
-            print(box_line(f"   {CYAN}[{i:4d}]{RESET} {WHITE}{em}{RESET}", UI_WIDTH, CYAN))
-        if len(selected_bases) > 5:
-            print(box_line(f"   {DIM}... (+{len(selected_bases) - 5} email lainnya dalam antrean){RESET}", UI_WIDTH, CYAN))
-    print(box_bottom(UI_WIDTH, CYAN))
+        print(box_top(UI_WIDTH, CYAN))
+        print(box_line(f"{BOLD}{CYAN}>> PRE-FLIGHT MISSION BRIEFING :: {mode_label.upper()} <<{RESET}", UI_WIDTH, CYAN, align="center"))
+        print(box_sep(UI_WIDTH, CYAN))
+        print(box_line(f" {DIM}TARGET VOTES :{RESET} {BOLD}{GREEN}{total_votes} votes{RESET}    {DIM}│  WORKERS :{RESET} {BOLD}{CYAN}{max_workers} parallel threads{RESET}", UI_WIDTH, CYAN))
+        if len(selected_bases) == 1:
+            print(box_line(f" {DIM}SOURCE NODE  :{RESET} Baris {start_line} -> {WHITE}{selected_bases[0]}{RESET}", UI_WIDTH, CYAN))
+        else:
+            print(box_line(f" {DIM}SOURCE RANGE :{RESET} Baris {start_line} s/d {end_line} ({len(selected_bases)} base emails)", UI_WIDTH, CYAN))
+            print(box_thin_sep(UI_WIDTH, CYAN))
+            preview_list = selected_bases[:5]
+            for i, em in enumerate(preview_list, start=start_line):
+                print(box_line(f"   {CYAN}[{i:4d}]{RESET} {WHITE}{em}{RESET}", UI_WIDTH, CYAN))
+            if len(selected_bases) > 5:
+                print(box_line(f"   {DIM}... (+{len(selected_bases) - 5} email lainnya dalam antrean){RESET}", UI_WIDTH, CYAN))
+        print(box_bottom(UI_WIDTH, CYAN))
 
-    if not auto_confirm:
+    if not auto_confirm and not tg_mode:
         confirm = input(f"\n {BOLD}{GREEN}root@Ade7asli:~#{RESET} Eksekusi misi sekarang? ({GREEN}gas{RESET}/{RED}batal{RESET}): ").strip().lower()
         if confirm != "gas":
             print(f"\n {YELLOW}[BATAL] Eksekusi dibatalkan. Progress tidak berubah.{RESET}\n")
@@ -1263,7 +1281,8 @@ def execute_menu_mode(
         base_url=DEFAULT_BASE_URL,
         delay_between_requests=DELAY_BETWEEN_REQUESTS,
         max_workers=max_workers,
-        mode_label=mode_label
+        mode_label=mode_label,
+        tg_mode=tg_mode
     )
 
     # Update progress hanya setelah eksekusi selesai dijalankan
@@ -1275,9 +1294,18 @@ def execute_menu_mode(
     progress["total_votes_sent"] = progress.get("total_votes_sent", 0) + summary.get("success_count", 0)
     save_progress(progress)
 
-    # Stage 5 (v3): AFTER-ACTION REPORT (AAR)
     elapsed = summary["elapsed_seconds"]
     speed = round(summary["attempted"] / elapsed, 2) if elapsed > 0 else 0.0
+
+    if tg_mode:
+        remaining_emails = max(0, total_available - new_next_idx)
+        print()
+        print(f"Selesai: {elapsed:.1f} detik ({speed:.1f} pkt/s)")
+        print(f"Berhasil: {summary['success_count']} | Gagal: {summary['failed_count']}")
+        print(f"Total Vote: {progress['total_votes_sent']} | Sisa Email: {remaining_emails}")
+        return progress
+
+    # Stage 5 (v3): AFTER-ACTION REPORT (AAR)
     is_perfect = summary["failed_count"] == 0
     mission_status = "OBJECTIVE SECURED" if is_perfect else "PARTIAL COMPLETE (CHECK LOGS)"
     border_col = C_AMBER if is_perfect else C_RED
@@ -1462,6 +1490,7 @@ def main():
     parser.add_argument("--mode", type=int, choices=[10, 100, 1000], help="Mode non-interaktif (10, 100, atau 1000 votes)")
     parser.add_argument("--yes", action="store_true", help="Lewati konfirmasi interaktif")
     parser.add_argument("--allow-non-id", action="store_true", help="Izinkan IP non-Indonesia (hanya untuk tes)")
+    parser.add_argument("--tg", action="store_true", help="Format output ringkas untuk Telegram")
     args = parser.parse_args()
 
     all_emails = load_emails_from_file(EMAIL_SOURCE_FILE)
@@ -1485,6 +1514,7 @@ def main():
                 require_matrix_auth=False,
                 auto_confirm=args.yes,
                 allow_non_id=args.allow_non_id,
+                tg_mode=args.tg,
             )
         except Exception as exc:
             print(f"\n {RED}[!] {exc}{RESET}\n")
