@@ -241,6 +241,7 @@ function spawnPythonTask({ kind, label, scriptRelPath, args, chatId }) {
     const startedAt = Date.now();
     let stdoutBuf = '';
     let stderrBuf = '';
+    let liveProg = '';
 
     const child = spawn(PYTHON_BIN, ['-u', scriptPath, ...args], {
       cwd: path.dirname(scriptPath),
@@ -255,18 +256,27 @@ function spawnPythonTask({ kind, label, scriptRelPath, args, chatId }) {
       if (stdoutBuf.length > 24000) stdoutBuf = stdoutBuf.slice(-16000);
     });
     child.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString('utf8');
-      if (stderrBuf.length > 8000) stderrBuf = stderrBuf.slice(-4000);
+      let txt = chunk.toString('utf8');
+      const progMatches = [...txt.matchAll(/__TG_PROG__:(\d+\/\d+)/g)];
+      if (progMatches.length > 0) {
+        liveProg = progMatches[progMatches.length - 1][1];
+        txt = txt.replace(/__TG_PROG__:\d+\/\d+\r?\n?/g, '');
+      }
+      if (txt) {
+        stderrBuf += txt;
+        if (stderrBuf.length > 8000) stderrBuf = stderrBuf.slice(-4000);
+      }
     });
 
     const heartbeat = setInterval(() => {
       if (!activeJob || activeJob.child !== child) return;
       const elapsed = Math.round((Date.now() - startedAt) / 1000);
-      const tail = stripAnsi(stdoutBuf).trim().split('\n').slice(kind === 'trax' ? -10 : -6).join('\n');
+      const tail = stripAnsi(stdoutBuf).trim().split('\n').slice(kind === 'trax' ? -12 : -6).join('\n');
+      const progLine = kind === 'trax' && liveProg ? `\nTerkirim: ${liveProg}` : '';
       editText(
         chatId,
         statusMsg.message_id,
-        `[${label}] Berjalan (${elapsed}s)...\n\n${tail || 'Menunggu output...'}`
+        `[${label}] Berjalan (${elapsed}s)...${progLine}\n\n${tail || 'Menunggu output...'}`
       );
     }, 5000);
 
