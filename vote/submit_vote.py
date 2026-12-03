@@ -18,12 +18,6 @@ from typing import Any, Dict, List, Optional
 import requests
 from requests.adapters import HTTPAdapter
 
-_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _ROOT_DIR not in sys.path:
-    sys.path.insert(0, _ROOT_DIR)
-
-from proxy_guard import apply_proxy_to_session, verify_indonesian_ip
-
 try:
     from PIL import Image
     HAS_PIL = True
@@ -60,7 +54,6 @@ def get_http_session(pool_maxsize: int = 32) -> requests.Session:
     session = getattr(_THREAD_LOCAL, "session", None)
     if session is None:
         session = requests.Session()
-        apply_proxy_to_session(session)
         adapter = HTTPAdapter(pool_connections=pool_maxsize, pool_maxsize=pool_maxsize)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
@@ -340,13 +333,9 @@ def run_vote_batch(
     screenshots: List[str],
     target_count: int,
     workers: int,
-    allow_non_id: bool = False,
     auto_switch: bool = True,
 ) -> Dict[str, int]:
-    """Jalankan batch upload & submit SkyVote dengan IP Guard dan auto-switch saat kuota penuh."""
-    ip_info = verify_indonesian_ip(allow_non_id=allow_non_id)
-    print(f"[IP GUARD] OK -> {ip_info.get('ip')} ({ip_info.get('country')} - {ip_info.get('city')})")
-
+    """Jalankan batch upload & submit SkyVote dengan auto-switch saat kuota penuh."""
     tgl = datetime.now().strftime("%Y-%m-%d")
     selected_files = build_randomized_screenshot_queue(screenshots, target_count)
     prewarm_image_cache(selected_files)
@@ -435,7 +424,6 @@ def main():
     parser.add_argument("--target", type=str, default=TARGET_NAMA, help="Nama target awal (default: Booster 1)")
     parser.add_argument("--no-auto-switch", action="store_true", help="Matikan pindah otomatis ke Booster berikutnya saat penuh")
     parser.add_argument("--yes", action="store_true", help="Lewati konfirmasi interaktif")
-    parser.add_argument("--allow-non-id", action="store_true", help="Izinkan IP non-Indonesia (hanya untuk tes)")
     args = parser.parse_args()
 
     auto_switch = not args.no_auto_switch
@@ -446,13 +434,6 @@ def main():
     print("=" * banner_width)
     print(title.center(banner_width))
     print("=" * banner_width)
-
-    try:
-        ip_info = verify_indonesian_ip(allow_non_id=args.allow_non_id)
-        print(f"[IP GUARD] Terverifikasi: {ip_info.get('ip')} ({ip_info.get('country')} - {ip_info.get('city')})")
-    except Exception as e:
-        print(f"[!] {e}")
-        sys.exit(2)
 
     screenshots = list_screenshots()
     if not screenshots:
@@ -482,7 +463,6 @@ def main():
             screenshots=screenshots,
             target_count=args.count,
             workers=workers,
-            allow_non_id=args.allow_non_id,
             auto_switch=auto_switch,
         )
         return
@@ -533,7 +513,6 @@ def main():
             screenshots=screenshots,
             target_count=target_count,
             workers=workers,
-            allow_non_id=args.allow_non_id,
             auto_switch=auto_switch,
         )
         employee, current_count, daily_limit = resolve_available_target(

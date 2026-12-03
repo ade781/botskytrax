@@ -3,7 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn, execFile } = require('child_process');
+const { spawn } = require('child_process');
 
 function loadEnvFile(envPath) {
   if (!fs.existsSync(envPath)) return;
@@ -43,6 +43,13 @@ if (!BOT_TOKEN || !ALLOWED_USER_ID) {
 }
 
 const TG_API = `https://api.telegram.org/bot${BOT_TOKEN}`;
+const SUPABASE_URL = 'https://jslxlhxpwecrxjprhisx.supabase.co';
+const SUPABASE_ANON_KEY =
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.' +
+  'eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImpzbHhsaHhwd2VjcnhqcHJoaXN4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODY1ODY1MzIsImV4cCI6MjEwMjE2MjUzMn0.' +
+  'UDL98uwq_ltqP2NaXqUYrjL16ZC60J5aZ9ko5t4pu1U';
+const BOOSTER_OPTIONS = ['Booster 1', 'Booster 2', 'Booster 3', 'Booster 4', 'Booster 5'];
+const STAKEHOLDER_LIMIT = 1000;
 
 function loadState() {
   try {
@@ -68,7 +75,7 @@ function saveState(st) {
 }
 
 const state = loadState();
-let activeJob = null; // { kind: 'vote'|'trax'|'agy', child, startedAt, label, cancelled }
+let activeJob = null; // { kind: 'vote'|'agy', child, startedAt, label, cancelled }
 let updateOffset = 0;
 
 function stripAnsi(str) {
@@ -108,17 +115,106 @@ async function tgCall(method, payload) {
   return data.result;
 }
 
-async function sendText(chatId, text) {
+async function sendText(chatId, text, extra = {}) {
   const chunks = splitTelegramChunks(text);
   let lastMsg = null;
-  for (const chunk of chunks) {
+  for (let i = 0; i < chunks.length; i++) {
+    const isLast = i === chunks.length - 1;
     lastMsg = await tgCall('sendMessage', {
       chat_id: chatId,
-      text: chunk,
+      text: chunks[i],
       disable_web_page_preview: true,
+      ...(isLast ? extra : {}),
     });
   }
   return lastMsg;
+}
+
+function getTodayWib() {
+  const now = new Date(Date.now() + 7 * 60 * 60 * 1000);
+  return now.toISOString().slice(0, 10);
+}
+
+async function fetchBoosterStatuses() {
+  const headers = {
+    apikey: SUPABASE_ANON_KEY,
+    Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+    'Content-Type': 'application/json',
+  };
+  let surveyId = 20;
+  let surveyName = 'Survei Aktif';
+  try {
+    const srvRes = await fetch(
+      `${SUPABASE_URL}/rest/v1/surveys?select=id,nama,is_default&status=eq.Aktif&tipe=eq.Eksternal`,
+      { headers }
+    );
+    if (srvRes.ok) {
+      const list = await srvRes.json();
+      if (Array.isArray(list) && list.length > 0) {
+        const chosen = list.find((s) => s.is_default) || list[0];
+        surveyId = chosen.id;
+        surveyName = chosen.nama || surveyName;
+      }
+    }
+  } catch (err) {
+    console.warn('[Supabase survey]', err.message);
+  }
+
+  const tanggal = getTodayWib();
+  const counts = await Promise.all(
+    BOOSTER_OPTIONS.map(async (nama) => {
+      try {
+        const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/employee_submission_count`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ p_survey_id: surveyId, p_nama: nama, p_tanggal: tanggal }),
+        });
+        if (!res.ok) return { nama, count: null };
+        const val = await res.json();
+        return { nama, count: Number(val) || 0 };
+      } catch {
+        return { nama, count: null };
+      }
+    })
+  );
+
+  return { surveyId, surveyName, tanggal, counts };
+}
+
+function buildTargetMenuPayload(statusData) {
+  const lines = [
+    `Target aktif: ${state.targetNama}`,
+    `Survei: ${statusData.surveyName} (${statusData.tanggal})`,
+    '',
+    'Kuota Booster 1–5 hari ini:',
+    ...statusData.counts.map((item) => {
+      const mark = item.nama === state.targetNama ? '✅ ' : '• ';
+      const cnt = item.count === null ? '?' : `${item.count}/${STAKEHOLDER_LIMIT}`;
+      return `${mark}${item.nama}: ${cnt}`;
+    }),
+    '',
+    'Pilih target di bawah:',
+  ];
+
+  const rows = [];
+  for (let i = 0; i < statusData.counts.length; i += 2) {
+    const slice = statusData.counts.slice(i, i + 2);
+    rows.push(
+      slice.map((item) => {
+        const prefix = item.nama === state.targetNama ? '✅ ' : '';
+        const cnt = item.count === null ? '?' : item.count;
+        return {
+          text: `${prefix}${item.nama} (${cnt})`,
+          callback_data: `set_target:${item.nama}`,
+        };
+      })
+    );
+  }
+
+  return {
+    text: lines.join('\n'),
+    reply_markup: { inline_keyboard: rows },
+  };
 }
 
 async function editText(chatId, messageId, text) {
@@ -138,47 +234,9 @@ async function editText(chatId, messageId, text) {
   }
 }
 
-function runProxyCheck() {
-  const scriptPath = path.join(BOTSKYTRAX_DIR, 'proxy_guard.py');
-  return new Promise((resolve) => {
-    execFile(
-      PYTHON_BIN,
-      [scriptPath],
-      { cwd: BOTSKYTRAX_DIR, timeout: 15000, env: process.env },
-      (err, stdout, stderr) => {
-        const raw = (stdout || '').trim();
-        try {
-          const parsed = JSON.parse(raw);
-          resolve({ code: err ? err.code || 1 : 0, data: parsed });
-        } catch {
-          resolve({
-            code: err ? err.code || 1 : 1,
-            data: { ok: false, error: stripAnsi(stderr || raw || (err ? err.message : 'Gagal cek IP')) },
-          });
-        }
-      }
-    );
-  });
-}
-
 function spawnPythonTask({ kind, label, scriptRelPath, args, chatId }) {
   return new Promise(async (resolve) => {
-    const statusMsg = await sendText(chatId, `[${label}] Memeriksa IP proxy Indonesia...`);
-    const ipCheck = await runProxyCheck();
-
-    if (!ipCheck.data.ok) {
-      const reason = ipCheck.data.error || `IP terdeteksi ${ipCheck.data.ip || '?'} (${ipCheck.data.country || '?'}) - bukan ID`;
-      await editText(chatId, statusMsg.message_id, `[${label}] DIBATALKAN oleh IP Guard:\n${reason}`);
-      resolve();
-      return;
-    }
-
-    await editText(
-      chatId,
-      statusMsg.message_id,
-      `[${label}] IP Guard OK: ${ipCheck.data.ip} (${ipCheck.data.country} - ${ipCheck.data.city || '-'})\nSedang berjalan...`
-    );
-
+    const statusMsg = await sendText(chatId, `[${label}] Memulai...`);
     const scriptPath = path.join(BOTSKYTRAX_DIR, scriptRelPath);
     const startedAt = Date.now();
     let stdoutBuf = '';
@@ -328,28 +386,44 @@ function runAgyPrompt(promptText, chatId) {
   });
 }
 
-function getTraxProgressSummary() {
-  const progPath = path.join(BOTSKYTRAX_DIR, 'trax', 'progress.json');
-  const emailPath = path.join(BOTSKYTRAX_DIR, 'trax', 'email.json');
+function buildVoteMenuMarkup() {
+  return {
+    inline_keyboard: [
+      [{ text: '🚀 10x Vote', callback_data: 'run_vote:10' }],
+      [{ text: '⚡ 100x Vote', callback_data: 'run_vote:100' }],
+      [{ text: '🔥 1000x Vote', callback_data: 'run_vote:1000' }],
+      [{ text: `🎯 Ganti Target (${state.targetNama})`, callback_data: 'menu:target' }],
+    ],
+  };
+}
+
+async function registerBotCommands() {
   try {
-    const prog = fs.existsSync(progPath) ? JSON.parse(fs.readFileSync(progPath, 'utf8')) : {};
-    let totalEmails = 0;
-    if (fs.existsSync(emailPath)) {
-      const emails = JSON.parse(fs.readFileSync(emailPath, 'utf8'));
-      totalEmails = Array.isArray(emails) ? emails.length : 0;
-    }
-    return `Skytrax Progress: ${prog.next_index || 0}/${totalEmails} email | Total terkirim: ${prog.total_votes_sent || 0} votes`;
+    await tgCall('setMyCommands', {
+      commands: [
+        { command: 'start', description: 'Buka menu utama SkyVote' },
+        { command: 'vote', description: 'Jalankan SkyVote (10 / 100 / 1000)' },
+        { command: 'target', description: 'Cek kuota & pilih Booster 1-5' },
+        { command: 'status', description: 'Cek proses aktif & target' },
+        { command: 'stop', description: 'Hentikan proses yang berjalan' },
+        { command: 'help', description: 'Tampilkan bantuan & menu' },
+      ],
+    });
   } catch (err) {
-    return `Skytrax Progress: gagal baca (${err.message})`;
+    console.warn('[setMyCommands]', err.message);
   }
 }
 
 async function handleMessage(msg) {
   if (!msg || !msg.from || !msg.chat) return;
-  if (msg.from.id !== ALLOWED_USER_ID) return;
+  if (msg.from.id !== ALLOWED_USER_ID) {
+    console.warn(`[IGNORED] Pesan dari user_id=${msg.from.id} (bukan ${ALLOWED_USER_ID})`);
+    return;
+  }
 
   const chatId = msg.chat.id;
   const text = (msg.text || '').trim();
+  console.log(`[MSG] from=${msg.from.id} text=${JSON.stringify(text)}`);
   if (!text) return;
 
   if (!text.startsWith('/')) {
@@ -357,7 +431,7 @@ async function handleMessage(msg) {
       await sendText(chatId, `Masih ada proses berjalan: ${activeJob.label}. Gunakan /stop jika ingin membatalkan.`);
       return;
     }
-    await runAgyPrompt(text, chatId);
+    runAgyPrompt(text, chatId).catch((err) => console.error('[agy error]', err.message));
     return;
   }
 
@@ -370,15 +444,14 @@ async function handleMessage(msg) {
     await sendText(
       chatId,
       [
-        'sky7asli — SkyVote & Skytrax Bot',
+        'sky7asli — SkyVote Bot',
+        `Target aktif: ${state.targetNama}`,
         '',
-        'Command khusus SkyVote & Skytrax:',
-        '/cekip — Cek IP & negara proxy aktif (wajib ID)',
-        `/target [nama] — Lihat/ganti target SkyVote (aktif: ${state.targetNama})`,
-        '/vote [10|100|1000] — Jalankan SkyVote (auto-pindah Booster jika penuh)',
-        '/trax [10|100|1000] — Jalankan Skytrax (default 10)',
-        '/status — Cek proses aktif, target, & progress Skytrax',
-        '/stop — Hentikan proses yang sedang berjalan',
+        'Command SkyVote:',
+        '/vote — Pilih & jalankan SkyVote (10 / 100 / 1000)',
+        '/target — Cek kuota & pilih Booster 1–5',
+        '/status — Cek proses aktif & target',
+        '/stop — Hentikan proses berjalan',
         '',
         'Chat biasa (tanpa "/") langsung diteruskan ke agy.',
       ].join('\n')
@@ -388,10 +461,9 @@ async function handleMessage(msg) {
 
   if (cmd === '/target') {
     if (!argRest) {
-      await sendText(
-        chatId,
-        `Target SkyVote saat ini: ${state.targetNama}\n(Auto-pindah Booster 1..10 aktif jika kuota harian penuh)\n\nGanti dengan: /target Booster 2`
-      );
+      const statusData = await fetchBoosterStatuses();
+      const menu = buildTargetMenuPayload(statusData);
+      await sendText(chatId, menu.text, { reply_markup: menu.reply_markup });
       return;
     }
     state.targetNama = argRest;
@@ -400,32 +472,11 @@ async function handleMessage(msg) {
     return;
   }
 
-  if (cmd === '/cekip') {
-    const res = await runProxyCheck();
-    const d = res.data;
-    if (d.error) {
-      await sendText(chatId, `[IP GUARD] GAGAL:\n${d.error}`);
-    } else {
-      await sendText(
-        chatId,
-        [
-          `[IP GUARD] ${d.ok ? 'AMAN (ID)' : 'DIBLOKIR (Bukan ID)'}`,
-          `IP      : ${d.ip || '-'}`,
-          `Negara  : ${d.country || '-'}`,
-          `Kota    : ${d.city || '-'}`,
-          `ISP/Org : ${d.org || '-'}`,
-          `Proxy   : ${d.proxy_configured ? 'Aktif' : 'Belum diset'}`,
-        ].join('\n')
-      );
-    }
-    return;
-  }
-
   if (cmd === '/status') {
     const jobText = activeJob
       ? `Aktif: ${activeJob.label} (${Math.round((Date.now() - activeJob.startedAt) / 1000)}s)`
       : 'Tidak ada proses berjalan.';
-    await sendText(chatId, `${jobText}\nTarget SkyVote: ${state.targetNama}\n${getTraxProgressSummary()}`);
+    await sendText(chatId, `${jobText}\nTarget SkyVote: ${state.targetNama}`);
     return;
   }
 
@@ -445,57 +496,152 @@ async function handleMessage(msg) {
       await sendText(chatId, `Masih ada proses berjalan: ${activeJob.label}. Gunakan /stop terlebih dahulu.`);
       return;
     }
-    const count = arg ? Number(arg) : 10;
+    if (!arg) {
+      await sendText(
+        chatId,
+        `Pilih jumlah SkyVote untuk target ${state.targetNama}:`,
+        { reply_markup: buildVoteMenuMarkup() }
+      );
+      return;
+    }
+    const count = Number(arg);
     if (![10, 100, 1000].includes(count)) {
       await sendText(chatId, 'Gunakan: /vote 10, /vote 100, atau /vote 1000');
       return;
     }
-    await spawnPythonTask({
+    spawnPythonTask({
       kind: 'vote',
       label: `SkyVote ${count}x (${state.targetNama})`,
       scriptRelPath: path.join('vote', 'submit_vote.py'),
       args: ['--count', String(count), '--target', state.targetNama, '--yes'],
       chatId,
-    });
+    }).catch((err) => console.error('[vote error]', err.message));
     return;
   }
 
-  if (cmd === '/trax') {
+  await sendText(chatId, 'Command tidak dikenal. Ketik /help untuk daftar command SkyVote.');
+}
+
+async function handleCallbackQuery(cb) {
+  if (!cb || !cb.from) return;
+  if (cb.from.id !== ALLOWED_USER_ID) {
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Tidak diizinkan.', show_alert: true });
+    } catch {}
+    return;
+  }
+  const data = String(cb.data || '');
+  const chatId = cb.message && cb.message.chat ? cb.message.chat.id : ALLOWED_USER_ID;
+
+  if (data.startsWith('set_target:')) {
+    const newTarget = data.slice('set_target:'.length).trim();
+    if (newTarget) {
+      state.targetNama = newTarget;
+      saveState(state);
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Target diubah ke ${newTarget}` });
+      } catch {}
+      if (cb.message && cb.message.chat) {
+        const statusData = await fetchBoosterStatuses();
+        const menu = buildTargetMenuPayload(statusData);
+        try {
+          await tgCall('editMessageText', {
+            chat_id: chatId,
+            message_id: cb.message.message_id,
+            text: menu.text,
+            reply_markup: menu.reply_markup,
+            disable_web_page_preview: true,
+          });
+        } catch (err) {
+          if (!String(err.message).includes('message is not modified')) {
+            console.warn('[CB editMessageText]', err.message);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (data.startsWith('run_vote:')) {
+    const count = Number(data.slice('run_vote:'.length));
     if (activeJob) {
-      await sendText(chatId, `Masih ada proses berjalan: ${activeJob.label}. Gunakan /stop terlebih dahulu.`);
+      try {
+        await tgCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: `Masih ada proses berjalan: ${activeJob.label}`,
+          show_alert: true,
+        });
+      } catch {}
       return;
     }
-    const mode = arg ? Number(arg) : 10;
-    if (![10, 100, 1000].includes(mode)) {
-      await sendText(chatId, 'Gunakan: /trax 10, /trax 100, atau /trax 1000');
-      return;
+    if ([10, 100, 1000].includes(count)) {
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Memulai SkyVote ${count}x...` });
+      } catch {}
+      spawnPythonTask({
+        kind: 'vote',
+        label: `SkyVote ${count}x (${state.targetNama})`,
+        scriptRelPath: path.join('vote', 'submit_vote.py'),
+        args: ['--count', String(count), '--target', state.targetNama, '--yes'],
+        chatId,
+      }).catch((err) => console.error('[vote error]', err.message));
     }
-    await spawnPythonTask({
-      kind: 'trax',
-      label: `Skytrax ${mode}x`,
-      scriptRelPath: path.join('trax', 'submit_survey.py'),
-      args: ['--mode', String(mode), '--yes'],
-      chatId,
-    });
     return;
   }
 
-  await sendText(chatId, 'Command tidak dikenal. Ketik /help untuk daftar command SkyVote & Skytrax.');
+  if (data === 'menu:target') {
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Mengambil kuota Booster 1-5...' });
+    } catch {}
+    const statusData = await fetchBoosterStatuses();
+    const menu = buildTargetMenuPayload(statusData);
+    await sendText(chatId, menu.text, { reply_markup: menu.reply_markup });
+    return;
+  }
+
+  if (data === 'menu:status') {
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id });
+    } catch {}
+    const jobText = activeJob
+      ? `Aktif: ${activeJob.label} (${Math.round((Date.now() - activeJob.startedAt) / 1000)}s)`
+      : 'Tidak ada proses berjalan.';
+    await sendText(chatId, `${jobText}\nTarget SkyVote: ${state.targetNama}`);
+    return;
+  }
+
+  if (data === 'menu:stop') {
+    if (!activeJob || !activeJob.child) {
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Tidak ada proses berjalan.' });
+      } catch {}
+      return;
+    }
+    activeJob.cancelled = true;
+    activeJob.child.kill('SIGTERM');
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Menghentikan ${activeJob.label}...` });
+    } catch {}
+    await sendText(chatId, `Menghentikan ${activeJob.label}...`);
+  }
 }
 
 async function pollLoop() {
   console.log(`[sky7asli] Bot aktif. Dir: ${BOTSKYTRAX_DIR}`);
+  await registerBotCommands();
   while (true) {
     try {
       const updates = await tgCall('getUpdates', {
         offset: updateOffset,
         timeout: 25,
-        allowed_updates: ['message'],
+        allowed_updates: ['message', 'callback_query'],
       });
       for (const upd of updates) {
         updateOffset = upd.update_id + 1;
         if (upd.message) {
           await handleMessage(upd.message);
+        } else if (upd.callback_query) {
+          await handleCallbackQuery(upd.callback_query);
         }
       }
     } catch (err) {
