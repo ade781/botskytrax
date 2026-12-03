@@ -755,7 +755,9 @@ def batch_process_surveys(
                 if tg_mode:
                     cp_step = 5 if total_valid <= 10 else (10 if total_valid <= 100 else 100)
                     if current_num % cp_step == 0 or current_num == total_valid:
-                        print(f"[{current_num}/{total_valid}] OK | {email}\nid:\n{auto_id}\ncsrf:\n{csrf_tok}")
+                        short_id = auto_id[-4:] if auto_id and auto_id != "-" else "-"
+                        short_csrf = csrf_tok[:6] if csrf_tok and csrf_tok != "-" else "-"
+                        print(f"[{current_num}/{total_valid}] OK\n{email}\nid: {short_id}\ncsrf: {short_csrf}")
                 else:
                     print(
                         f"  {C_GRAY}[{C_WHITE}{current_num:03d}/{total_valid:03d}{C_GRAY}]{C_RESET} "
@@ -775,7 +777,9 @@ def batch_process_surveys(
                     if current_num % cp_step == 0 or current_num == total_valid:
                         fail_id = str(result.get("auto_id", "-"))
                         fail_csrf = str(result.get("csrf_token", "-"))
-                        print(f"[{current_num}/{total_valid}] GAGAL ({status_code}) | {email}\nid:\n{fail_id}\ncsrf:\n{fail_csrf}\nerror: {err_msg[:50]}")
+                        short_id = fail_id[-4:] if fail_id and fail_id != "-" else "-"
+                        short_csrf = fail_csrf[:6] if fail_csrf and fail_csrf != "-" else "-"
+                        print(f"[{current_num}/{total_valid}] GAGAL ({status_code})\n{email}\nid: {short_id}\ncsrf: {short_csrf}\nerror: {err_msg[:50]}")
                 else:
                     print(
                         f"  {C_GRAY}[{C_WHITE}{current_num:03d}/{total_valid:03d}{C_GRAY}]{C_RESET} "
