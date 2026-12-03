@@ -354,8 +354,8 @@ function runAgyPrompt(promptText, chatId) {
       cwd: BOTSKYTRAX_DIR,
       env: {
         ...process.env,
-        HOME: '/root',
-        PATH: `/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${process.env.PATH || ''}`,
+        HOME: process.env.HOME || '/home/ubuntu',
+        PATH: `${process.env.HOME || '/home/ubuntu'}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${process.env.PATH || ''}`,
         NO_COLOR: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
