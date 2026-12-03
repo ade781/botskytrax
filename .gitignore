@@ -9,3 +9,5 @@ vote/screenshot/
 screenshot/
 .venv/
 venv/
+
+trax/.sync.json

@@ -386,6 +386,29 @@ function runAgyPrompt(promptText, chatId) {
   });
 }
 
+function readTraxStats() {
+  const progressPath = path.join(BOTSKYTRAX_DIR, 'trax', 'progress.json');
+  const emailPath = path.join(BOTSKYTRAX_DIR, 'trax', 'email.json');
+  let nextIndex = 0;
+  let totalVotes = 0;
+  let totalEmails = 0;
+  try {
+    if (fs.existsSync(progressPath)) {
+      const p = JSON.parse(fs.readFileSync(progressPath, 'utf8'));
+      nextIndex = Number(p.next_index || 0);
+      totalVotes = Number(p.total_votes_sent || 0);
+    }
+  } catch {}
+  try {
+    if (fs.existsSync(emailPath)) {
+      const e = JSON.parse(fs.readFileSync(emailPath, 'utf8'));
+      if (Array.isArray(e)) totalEmails = e.length;
+    }
+  } catch {}
+  const remaining = Math.max(0, totalEmails - nextIndex);
+  return { totalVotes, nextIndex, totalEmails, remaining };
+}
+
 function buildVoteMenuMarkup() {
   return {
     inline_keyboard: [
@@ -397,14 +420,25 @@ function buildVoteMenuMarkup() {
   };
 }
 
+function buildTraxMenuMarkup() {
+  return {
+    inline_keyboard: [
+      [{ text: '🚀 10x Trax (1 email)', callback_data: 'run_trax:10' }],
+      [{ text: '⚡ 100x Trax (10 email)', callback_data: 'run_trax:100' }],
+      [{ text: '🔥 1000x Trax (100 email)', callback_data: 'run_trax:1000' }],
+    ],
+  };
+}
+
 async function registerBotCommands() {
   try {
     await tgCall('setMyCommands', {
       commands: [
-        { command: 'start', description: 'Buka menu utama SkyVote' },
+        { command: 'start', description: 'Buka menu utama SkyVote & Skytrax' },
         { command: 'vote', description: 'Jalankan SkyVote (10 / 100 / 1000)' },
+        { command: 'trax', description: 'Jalankan Skytrax Survey (10 / 100 / 1000)' },
         { command: 'target', description: 'Cek kuota & pilih Booster 1-5' },
-        { command: 'status', description: 'Cek proses aktif & target' },
+        { command: 'status', description: 'Cek proses aktif, target & sisa email' },
         { command: 'stop', description: 'Hentikan proses yang berjalan' },
         { command: 'help', description: 'Tampilkan bantuan & menu' },
       ],
@@ -441,16 +475,19 @@ async function handleMessage(msg) {
   const argRest = parts.slice(1).join(' ').trim();
 
   if (cmd === '/start' || cmd === '/help') {
+    const trax = readTraxStats();
     await sendText(
       chatId,
       [
-        'sky7asli — SkyVote Bot',
-        `Target aktif: ${state.targetNama}`,
+        'sky7asli — SkyVote & Skytrax Bot',
+        `Target SkyVote aktif: ${state.targetNama}`,
+        `Skytrax: ${trax.totalVotes.toLocaleString('id-ID')} votes | Sisa email: ${trax.remaining.toLocaleString('id-ID')}/${trax.totalEmails.toLocaleString('id-ID')}`,
         '',
-        'Command SkyVote:',
+        'Command:',
         '/vote — Pilih & jalankan SkyVote (10 / 100 / 1000)',
+        '/trax — Pilih & jalankan Skytrax (10 / 100 / 1000)',
         '/target — Cek kuota & pilih Booster 1–5',
-        '/status — Cek proses aktif & target',
+        '/status — Cek proses aktif, target & sisa email',
         '/stop — Hentikan proses berjalan',
         '',
         'Chat biasa (tanpa "/") langsung diteruskan ke agy.',
@@ -473,10 +510,14 @@ async function handleMessage(msg) {
   }
 
   if (cmd === '/status') {
+    const trax = readTraxStats();
     const jobText = activeJob
       ? `Aktif: ${activeJob.label} (${Math.round((Date.now() - activeJob.startedAt) / 1000)}s)`
       : 'Tidak ada proses berjalan.';
-    await sendText(chatId, `${jobText}\nTarget SkyVote: ${state.targetNama}`);
+    await sendText(
+      chatId,
+      `${jobText}\nTarget SkyVote: ${state.targetNama}\nSkytrax: ${trax.totalVotes.toLocaleString('id-ID')} votes | Sisa email: ${trax.remaining.toLocaleString('id-ID')}`
+    );
     return;
   }
 
@@ -519,7 +560,36 @@ async function handleMessage(msg) {
     return;
   }
 
-  await sendText(chatId, 'Command tidak dikenal. Ketik /help untuk daftar command SkyVote.');
+  if (cmd === '/trax') {
+    if (activeJob) {
+      await sendText(chatId, `Masih ada proses berjalan: ${activeJob.label}. Gunakan /stop terlebih dahulu.`);
+      return;
+    }
+    const trax = readTraxStats();
+    if (!arg) {
+      await sendText(
+        chatId,
+        `Pilih jumlah Skytrax Survey:\nTotal terkirim: ${trax.totalVotes.toLocaleString('id-ID')} votes\nSisa email: ${trax.remaining.toLocaleString('id-ID')}/${trax.totalEmails.toLocaleString('id-ID')}`,
+        { reply_markup: buildTraxMenuMarkup() }
+      );
+      return;
+    }
+    const count = Number(arg);
+    if (![10, 100, 1000].includes(count)) {
+      await sendText(chatId, 'Gunakan: /trax 10, /trax 100, atau /trax 1000');
+      return;
+    }
+    spawnPythonTask({
+      kind: 'trax',
+      label: `Skytrax ${count}x`,
+      scriptRelPath: path.join('trax', 'submit_survey.py'),
+      args: ['--mode', String(count), '--yes', '--allow-non-id'],
+      chatId,
+    }).catch((err) => console.error('[trax error]', err.message));
+    return;
+  }
+
+  await sendText(chatId, 'Command tidak dikenal. Ketik /help untuk daftar command.');
 }
 
 async function handleCallbackQuery(cb) {
@@ -585,6 +655,33 @@ async function handleCallbackQuery(cb) {
         args: ['--count', String(count), '--target', state.targetNama, '--yes'],
         chatId,
       }).catch((err) => console.error('[vote error]', err.message));
+    }
+    return;
+  }
+
+  if (data.startsWith('run_trax:')) {
+    const count = Number(data.slice('run_trax:'.length));
+    if (activeJob) {
+      try {
+        await tgCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: `Masih ada proses berjalan: ${activeJob.label}`,
+          show_alert: true,
+        });
+      } catch {}
+      return;
+    }
+    if ([10, 100, 1000].includes(count)) {
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Memulai Skytrax ${count}x...` });
+      } catch {}
+      spawnPythonTask({
+        kind: 'trax',
+        label: `Skytrax ${count}x`,
+        scriptRelPath: path.join('trax', 'submit_survey.py'),
+        args: ['--mode', String(count), '--yes', '--allow-non-id'],
+        chatId,
+      }).catch((err) => console.error('[trax error]', err.message));
     }
     return;
   }

@@ -345,10 +345,54 @@ def setup_logger(log_to_file: bool = True, log_filename: str = DEFAULT_LOG_FILE,
 
 
 # ==========================================================
-# MANAJEMEN PROGRESS (progress.json)
+# MANAJEMEN PROGRESS (progress.json + Remote Sync API)
 # ==========================================================
+SYNC_CONFIG_FILE = os.path.join(BASE_DIR, ".sync.json")
+
+
+def _load_sync_config() -> Optional[Dict[str, str]]:
+    url = os.environ.get("TRAX_SYNC_URL", "").strip()
+    token = os.environ.get("TRAX_SYNC_TOKEN", "").strip()
+    if url:
+        return {"url": url, "token": token}
+    if os.path.exists(SYNC_CONFIG_FILE):
+        try:
+            with open(SYNC_CONFIG_FILE, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if isinstance(cfg, dict) and cfg.get("url"):
+                return {"url": str(cfg["url"]).strip(), "token": str(cfg.get("token", "")).strip()}
+        except Exception:
+            pass
+    return None
+
+
+def _sync_remote_get(cfg: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    try:
+        headers = {"Accept": "application/json"}
+        if cfg.get("token"):
+            headers["X-Sync-Token"] = cfg["token"]
+        resp = requests.get(cfg["url"], headers=headers, timeout=5)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and "next_index" in data:
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _sync_remote_post(cfg: Dict[str, str], state: Dict[str, Any]) -> None:
+    try:
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if cfg.get("token"):
+            headers["X-Sync-Token"] = cfg["token"]
+        requests.post(cfg["url"], json=state, headers=headers, timeout=5)
+    except Exception:
+        pass
+
+
 def load_progress(filepath: str = PROGRESS_FILE) -> Dict[str, Any]:
-    """Membaca status progress terakhir dari progress.json."""
+    """Membaca status progress terakhir dari Remote Sync API (jika ada) atau progress.json."""
     default_state = {
         "next_index": 0,
         "last_email": None,
@@ -357,24 +401,38 @@ def load_progress(filepath: str = PROGRESS_FILE) -> Dict[str, Any]:
         "total_votes_sent": 0,
         "updated_at": None
     }
-    if not os.path.exists(filepath):
-        return default_state
+    if os.path.exists(filepath):
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                default_state.update(data)
+        except Exception:
+            pass
 
-    try:
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            default_state.update(data)
-        return default_state
-    except Exception:
-        return default_state
+    cfg = _load_sync_config()
+    if cfg:
+        remote = _sync_remote_get(cfg)
+        if remote:
+            for k in ("next_index", "last_email", "last_line_number", "total_emails_used", "total_votes_sent", "updated_at"):
+                if k in remote:
+                    default_state[k] = remote[k]
+            try:
+                with open(filepath, "w", encoding="utf-8") as f:
+                    json.dump(default_state, f, indent=2)
+            except Exception:
+                pass
+    return default_state
 
 
 def save_progress(state: Dict[str, Any], filepath: str = PROGRESS_FILE):
-    """Menyimpan status progress terbaru ke progress.json."""
+    """Menyimpan status progress terbaru ke progress.json dan Remote Sync API (jika ada)."""
     state["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with open(filepath, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
+    cfg = _load_sync_config()
+    if cfg:
+        _sync_remote_post(cfg, state)
 
 
 # ==========================================================
