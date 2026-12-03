@@ -357,7 +357,7 @@ def _load_sync_config() -> Optional[Dict[str, str]]:
         return {"url": url, "token": token}
     if os.path.exists(SYNC_CONFIG_FILE):
         try:
-            with open(SYNC_CONFIG_FILE, "r", encoding="utf-8") as f:
+            with open(SYNC_CONFIG_FILE, "r", encoding="utf-8-sig") as f:
                 cfg = json.load(f)
             if isinstance(cfg, dict) and cfg.get("url"):
                 return {"url": str(cfg["url"]).strip(), "token": str(cfg.get("token", "")).strip()}
