@@ -278,7 +278,7 @@ function spawnPythonTask({ kind, label, scriptRelPath, args, chatId }) {
         statusMsg.message_id,
         `[${label}] Berjalan (${elapsed}s)...${progLine}\n\n${tail || 'Menunggu output...'}`
       );
-    }, 5000);
+    }, 2500);
 
     child.on('error', async (err) => {
       clearInterval(heartbeat);
@@ -415,13 +415,13 @@ function readTraxStats() {
       nextIndex = Number(p.next_index || 0);
       totalVotes = Number(p.total_votes_sent || 0);
     }
-  } catch {}
+  } catch { }
   try {
     if (fs.existsSync(emailPath)) {
       const e = JSON.parse(fs.readFileSync(emailPath, 'utf8'));
       if (Array.isArray(e)) totalEmails = e.length;
     }
-  } catch {}
+  } catch { }
   const remaining = Math.max(0, totalEmails - nextIndex);
   return { totalVotes, nextIndex, totalEmails, remaining };
 }
@@ -453,7 +453,7 @@ async function registerBotCommands() {
       commands: [
         { command: 'start', description: 'Buka menu utama SkyVote & Skytrax' },
         { command: 'vote', description: 'Jalankan SkyVote (10 / 100 / 1000)' },
-        { command: 'trax', description: 'Jalankan Skytrax Survey (10 / 100 / 1000)' },
+        { command: 'trax', description: 'Jalankan Skytrax (10 / 100 / 1000)' },
         { command: 'target', description: 'Cek kuota & pilih Booster 1-5' },
         { command: 'status', description: 'Cek proses aktif, target & sisa email' },
         { command: 'stop', description: 'Hentikan proses yang berjalan' },
@@ -614,7 +614,7 @@ async function handleCallbackQuery(cb) {
   if (cb.from.id !== ALLOWED_USER_ID) {
     try {
       await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Tidak diizinkan.', show_alert: true });
-    } catch {}
+    } catch { }
     return;
   }
   const data = String(cb.data || '');
@@ -627,7 +627,7 @@ async function handleCallbackQuery(cb) {
       saveState(state);
       try {
         await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Target diubah ke ${newTarget}` });
-      } catch {}
+      } catch { }
       if (cb.message && cb.message.chat) {
         const statusData = await fetchBoosterStatuses();
         const menu = buildTargetMenuPayload(statusData);
@@ -658,13 +658,13 @@ async function handleCallbackQuery(cb) {
           text: `Masih ada proses berjalan: ${activeJob.label}`,
           show_alert: true,
         });
-      } catch {}
+      } catch { }
       return;
     }
     if ([10, 100, 1000].includes(count)) {
       try {
         await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Memulai SkyVote ${count}x...` });
-      } catch {}
+      } catch { }
       spawnPythonTask({
         kind: 'vote',
         label: `SkyVote ${count}x (${state.targetNama})`,
@@ -685,13 +685,13 @@ async function handleCallbackQuery(cb) {
           text: `Masih ada proses berjalan: ${activeJob.label}`,
           show_alert: true,
         });
-      } catch {}
+      } catch { }
       return;
     }
     if ([10, 100, 1000].includes(count)) {
       try {
         await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Memulai Skytrax ${count}x...` });
-      } catch {}
+      } catch { }
       spawnPythonTask({
         kind: 'trax',
         label: `Skytrax ${count}x`,
@@ -706,7 +706,7 @@ async function handleCallbackQuery(cb) {
   if (data === 'menu:target') {
     try {
       await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Mengambil kuota Booster 1-5...' });
-    } catch {}
+    } catch { }
     const statusData = await fetchBoosterStatuses();
     const menu = buildTargetMenuPayload(statusData);
     await sendText(chatId, menu.text, { reply_markup: menu.reply_markup });
@@ -716,7 +716,7 @@ async function handleCallbackQuery(cb) {
   if (data === 'menu:status') {
     try {
       await tgCall('answerCallbackQuery', { callback_query_id: cb.id });
-    } catch {}
+    } catch { }
     const jobText = activeJob
       ? `Aktif: ${activeJob.label} (${Math.round((Date.now() - activeJob.startedAt) / 1000)}s)`
       : 'Tidak ada proses berjalan.';
@@ -728,14 +728,14 @@ async function handleCallbackQuery(cb) {
     if (!activeJob || !activeJob.child) {
       try {
         await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Tidak ada proses berjalan.' });
-      } catch {}
+      } catch { }
       return;
     }
     activeJob.cancelled = true;
     activeJob.child.kill('SIGTERM');
     try {
       await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Menghentikan ${activeJob.label}...` });
-    } catch {}
+    } catch { }
     await sendText(chatId, `Menghentikan ${activeJob.label}...`);
   }
 }
