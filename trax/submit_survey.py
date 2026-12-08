@@ -13,13 +13,15 @@ import argparse
 import concurrent.futures
 import json
 import logging
+import math
 import os
 import random
 import re
+import signal
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import requests
 from requests.adapters import HTTPAdapter
 
@@ -276,6 +278,11 @@ RANDOM_NUM_MIN = 1
 RANDOM_NUM_MAX = 100
 MAX_WORKERS = 10               # Jumlah koneksi paralel (10 jalur)
 DELAY_BETWEEN_REQUESTS = 0.0   # Jeda antar request dalam detik (opsional, misal 0.5)
+MAX_CUSTOM_VOTES = 10000
+MIN_DURATION_HOURS = 1.0
+MAX_DURATION_HOURS = 5.0
+DEFAULT_MAX_CONSECUTIVE_FAIL = 20
+SHUFFLE_CHUNK_BASE_EMAILS = 10  # Acak per blok 10 base email (100 vote) agar checkpoint presisi
 
 DEFAULT_BASE_URL = "https://www.worldairportsurvey.com"
 DEFAULT_CSRF_PATH = "/Surveys/Airport/admin.php?method=csrfToken"
@@ -426,10 +433,12 @@ def load_progress(filepath: str = PROGRESS_FILE) -> Dict[str, Any]:
 
 
 def save_progress(state: Dict[str, Any], filepath: str = PROGRESS_FILE):
-    """Menyimpan status progress terbaru ke progress.json dan Remote Sync API (jika ada)."""
+    """Menyimpan status progress terbaru secara atomik ke progress.json dan Remote Sync API (jika ada)."""
     state["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with open(filepath, "w", encoding="utf-8") as f:
+    tmp_path = f"{filepath}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
+    os.replace(tmp_path, filepath)
     cfg = _load_sync_config()
     if cfg:
         _sync_remote_post(cfg, state)
@@ -661,6 +670,33 @@ def submit_single_survey_request(
         }
 
 
+def build_paced_schedule(
+    total_items: int,
+    duration_seconds: float,
+    jitter_ratio: float = 0.25,
+) -> List[float]:
+    """Membuat jadwal offset detik untuk tiap submit sepanjang duration_seconds dengan jitter acak."""
+    if total_items <= 1 or duration_seconds <= 0:
+        return [0.0] * max(0, total_items)
+
+    step = duration_seconds / float(total_items)
+    max_offset = max(0.0, duration_seconds - min(step, 2.0))
+    offsets: List[float] = [0.0]
+    for i in range(1, total_items):
+        nominal = i * step
+        jitter = random.uniform(-step * jitter_ratio, step * jitter_ratio)
+        offsets.append(max(0.0, min(max_offset, nominal + jitter)))
+    offsets.sort()
+    return offsets
+
+
+def format_duration_hours(hours: float) -> str:
+    """Format durasi jam menjadi string ringkas (mis. '4 jam' atau '1.5 jam')."""
+    if float(hours).is_integer():
+        return f"{int(hours)} jam"
+    return f"{hours:g} jam"
+
+
 def batch_process_surveys(
     emails: List[str],
     base_url: str = DEFAULT_BASE_URL,
@@ -671,10 +707,18 @@ def batch_process_surveys(
     verbose_log: bool = False,
     max_workers: int = MAX_WORKERS,
     mode_label: str = "SURVEY_BATCH",
-    tg_mode: bool = False
+    tg_mode: bool = False,
+    duration_seconds: float = 0.0,
+    stop_event: Optional[threading.Event] = None,
+    email_base_map: Optional[Dict[str, int]] = None,
+    on_checkpoint: Optional[Callable[[int, int, int], None]] = None,
+    max_consecutive_fail: int = DEFAULT_MAX_CONSECUTIVE_FAIL,
 ) -> Dict[str, Any]:
-    """Memproses daftar email secara batch dengan pemrosesan paralel (multithreading)."""
+    """Memproses daftar email secara batch (burst paralel atau paced sesuai durasi)."""
     setup_logger(log_to_file=log_to_file, log_filename=log_filename, verbose=verbose_log)
+
+    if stop_event is None:
+        stop_event = threading.Event()
 
     start_time = time.time()
     total_input = len(emails)
@@ -685,6 +729,10 @@ def batch_process_surveys(
     logger.info(f"Target Base URL         : {base_url}")
     logger.info(f"Total target vote       : {total_input}")
     logger.info(f"Max Workers (Paralel)   : {max_workers}")
+    if duration_seconds > 0:
+        logger.info(f"Target Durasi           : {duration_seconds:.0f} detik ({duration_seconds / 3600:.2f} jam)")
+    if max_consecutive_fail > 0:
+        logger.info(f"Circuit Breaker Limit   : {max_consecutive_fail}x gagal berturut-turut")
 
     valid_unique, duplicates, invalid_format = filter_and_deduplicate_emails(emails)
 
@@ -694,17 +742,27 @@ def batch_process_surveys(
         logger.warning(f"Email duplikat diabaikan: {dup}")
 
     results: List[Dict[str, Any]] = []
-    success_count = 0
-    failed_count = 0
+    success_count: int = 0
+    failed_count: int = 0
+    consecutive_failures: int = 0
+    circuit_breaker_triggered: bool = False
+    circuit_breaker_reason: str = ""
     failed_items: List[Dict[str, str]] = []
     shared_session = apply_proxy_to_session(requests.Session()) if not fresh_session_per_item else None
     batch_headers = get_default_headers(base_url)
     pool_size = max(32, max_workers + 4)
     print_lock = threading.Lock()
-    completed_counter = 0
+    checkpoint_lock = threading.Lock()
+    completed_counter: int = 0
+    max_touched_base_idx: int = -1
+    last_cp_completed: int = 0
+    last_cp_time: float = start_time
 
     if tg_mode:
-        print(f"Mulai {mode_label} ({len(valid_unique)} votes, {max_workers} threads)")
+        dur_tag = f", durasi {format_duration_hours(duration_seconds / 3600.0)}" if duration_seconds > 0 else ""
+        print(f"Mulai {mode_label} ({len(valid_unique)} votes{dur_tag}, {max_workers} threads)")
+        sys.stderr.write(f"__TG_PROG__:0/{len(valid_unique)}|0|0\n")
+        sys.stderr.flush()
     else:
         print()
         print(v3_box_top(C_GRAY))
@@ -717,8 +775,14 @@ def batch_process_surveys(
         )
         print(v3_box_bottom(C_GRAY))
 
-    def worker_submit(idx_original: int, email: str) -> Dict[str, Any]:
-        nonlocal success_count, failed_count, completed_counter
+    def worker_submit(idx_original: int, email: str) -> Optional[Dict[str, Any]]:
+        nonlocal success_count, failed_count, completed_counter, max_touched_base_idx
+        nonlocal last_cp_completed, last_cp_time, consecutive_failures
+        nonlocal circuit_breaker_triggered, circuit_breaker_reason
+
+        if stop_event is not None and stop_event.is_set():
+            return None
+
         if fresh_session_per_item:
             current_session = get_thread_http_session(pool_maxsize=pool_size)
             current_session.cookies.clear()
@@ -732,6 +796,7 @@ def batch_process_surveys(
         )
         result["index"] = idx_original
 
+        checkpoint_payload: Optional[Tuple[int, int, int]] = None
         with print_lock:
             completed_counter += 1
             current_num = completed_counter
@@ -739,9 +804,16 @@ def batch_process_surveys(
             total_valid = len(valid_unique)
             ts = now_hms()
             email_col = email if len(email) <= 24 else email[:21] + "..."
+            if email_base_map is not None:
+                base_idx = email_base_map.get(email.lower(), -1)
+                if base_idx > max_touched_base_idx:
+                    max_touched_base_idx = base_idx
+
+            cp_step = 5 if total_valid <= 10 else (10 if total_valid <= 100 else (50 if total_valid <= 1000 else 100))
 
             if result.get("success"):
                 success_count += 1
+                consecutive_failures = 0
                 auto_id = str(result.get("auto_id", "-"))
                 csrf_tok = str(result.get("csrf_token", "-"))
                 f31_val = result.get("f31", "-")
@@ -753,10 +825,9 @@ def batch_process_surveys(
                     f"f32: {f32_val} | f6: {f6_val} | f31: \"{f31_val}\""
                 )
                 if tg_mode:
-                    sys.stderr.write(f"__TG_PROG__:{current_num}/{total_valid}\n")
+                    sys.stderr.write(f"__TG_PROG__:{current_num}/{total_valid}|{success_count}|{failed_count}\n")
                     sys.stderr.flush()
-                    cp_step = 5 if total_valid <= 10 else (10 if total_valid <= 100 else 100)
-                    if current_num % cp_step == 0 or current_num == total_valid:
+                    if current_num == 1 or current_num % cp_step == 0 or current_num == total_valid:
                         short_id = auto_id[-4:] if auto_id and auto_id != "-" else "-"
                         short_csrf = csrf_tok[:6] if csrf_tok and csrf_tok != "-" else "-"
                         print(f"[{current_num}/{total_valid}] OK\n{email}\nid: {short_id}\ncsrf: {short_csrf}\n------------------------------------")
@@ -770,15 +841,15 @@ def batch_process_surveys(
                     )
             else:
                 failed_count += 1
+                consecutive_failures += 1
                 err_msg = result.get("error", "Unknown error")
                 status_code = str(result.get("status", "ERR"))
                 failed_items.append({"email": email, "error": err_msg})
                 logger.error(f"  -> [GAGAL] [{status_code}] | {err_msg}")
                 if tg_mode:
-                    sys.stderr.write(f"__TG_PROG__:{current_num}/{total_valid}\n")
+                    sys.stderr.write(f"__TG_PROG__:{current_num}/{total_valid}|{success_count}|{failed_count}\n")
                     sys.stderr.flush()
-                    cp_step = 5 if total_valid <= 10 else (10 if total_valid <= 100 else 100)
-                    if current_num % cp_step == 0 or current_num == total_valid:
+                    if current_num == 1 or current_num % cp_step == 0 or current_num == total_valid:
                         fail_id = str(result.get("auto_id", "-"))
                         fail_csrf = str(result.get("csrf_token", "-"))
                         short_id = fail_id[-4:] if fail_id and fail_id != "-" else "-"
@@ -793,11 +864,63 @@ def batch_process_surveys(
                         f"{C_RED}[FAILED]{C_RESET}"
                     )
 
+                if (
+                    max_consecutive_fail > 0
+                    and consecutive_failures >= max_consecutive_fail
+                    and not circuit_breaker_triggered
+                ):
+                    circuit_breaker_triggered = True
+                    clean_err = str(err_msg).replace("\n", " ").strip()[:80]
+                    circuit_breaker_reason = f"{consecutive_failures}x gagal berturut-turut ([{status_code}] {clean_err})"
+                    stop_event.set()
+                    logger.error(f"[CIRCUIT BREAKER] {circuit_breaker_reason}. Menghentikan batch otomatis!")
+                    if tg_mode:
+                        sys.stderr.write(f"__TG_ALERT__:CIRCUIT_BREAKER|{circuit_breaker_reason}\n")
+                        sys.stderr.flush()
+                    else:
+                        print(f"\n {BOLD}{RED}[CIRCUIT BREAKER] {circuit_breaker_reason} — Batch dihentikan otomatis!{RESET}\n")
+
+            now_ts = time.time()
+            if on_checkpoint is not None and (
+                (current_num - last_cp_completed >= 25) or (now_ts - last_cp_time >= 60.0)
+            ):
+                last_cp_completed = current_num
+                last_cp_time = now_ts
+                checkpoint_payload = (current_num, success_count, max_touched_base_idx)
+
+        if checkpoint_payload is not None and on_checkpoint is not None:
+            with checkpoint_lock:
+                try:
+                    on_checkpoint(*checkpoint_payload)
+                except Exception as cp_err:
+                    logger.warning(f"Checkpoint progress gagal: {cp_err}")
+
         return result
 
-    # Eksekusi paralel jika max_workers > 1
+    # Eksekusi terjadwal (paced) jika duration_seconds > 0, atau burst paralel seperti sebelumnya
     try:
-        if max_workers > 1 and len(valid_unique) > 1:
+        if duration_seconds > 0 and len(valid_unique) > 1:
+            schedule = build_paced_schedule(len(valid_unique), duration_seconds)
+            futures: List[concurrent.futures.Future] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
+                for idx, (email, target_offset) in enumerate(zip(valid_unique, schedule), start=1):
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    wait_sec = (start_time + target_offset) - time.time()
+                    if wait_sec > 0:
+                        if stop_event is not None:
+                            if stop_event.wait(timeout=wait_sec):
+                                break
+                        else:
+                            time.sleep(wait_sec)
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    futures.append(executor.submit(worker_submit, idx, email))
+                    if len(futures) >= max(8, max_workers * 4):
+                        futures = [f for f in futures if not f.done()]
+                if futures:
+                    concurrent.futures.wait(futures)
+        elif max_workers > 1 and len(valid_unique) > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = [
                     executor.submit(worker_submit, idx, email)
@@ -806,9 +929,15 @@ def batch_process_surveys(
                 concurrent.futures.wait(futures)
         else:
             for idx, email in enumerate(valid_unique, start=1):
+                if stop_event is not None and stop_event.is_set():
+                    break
                 worker_submit(idx, email)
                 if delay_between_requests > 0 and idx < len(valid_unique):
-                    time.sleep(delay_between_requests)
+                    if stop_event is not None:
+                        if stop_event.wait(timeout=delay_between_requests):
+                            break
+                    else:
+                        time.sleep(delay_between_requests)
     finally:
         if fresh_session_per_item:
             close_all_http_sessions()
@@ -816,19 +945,24 @@ def batch_process_surveys(
             shared_session.close()
 
     elapsed_time = round(time.time() - start_time, 2)
-    success_rate = round((success_count / len(valid_unique) * 100), 2) if valid_unique else 0.0
+    attempted: int = int(completed_counter)
+    success_rate: float = round((float(success_count) / float(attempted) * 100.0), 2) if attempted > 0 else 0.0
 
     summary = {
         "total_input": total_input,
         "valid_unique": len(valid_unique),
         "invalid_format_count": len(invalid_format),
         "duplicates_count": len(duplicates),
-        "attempted": len(valid_unique),
+        "attempted": attempted,
         "success_count": success_count,
         "failed_count": failed_count,
         "failed_items": failed_items,
         "success_rate_percent": success_rate,
         "elapsed_seconds": elapsed_time,
+        "stopped_early": bool(stop_event is not None and stop_event.is_set()),
+        "circuit_breaker_triggered": circuit_breaker_triggered,
+        "circuit_breaker_reason": circuit_breaker_reason,
+        "max_touched_base_idx": max_touched_base_idx,
         "results": results
     }
 
@@ -838,28 +972,65 @@ def batch_process_surveys(
 # ==========================================================
 # LOGIKA MENU INTERAKTIF
 # ==========================================================
+def prepare_vote_queue_with_map(
+    base_emails: List[str],
+    variants_per_email: int = VARIANTS_PER_EMAIL,
+    shuffle_queue: bool = False,
+    target_votes: Optional[int] = None,
+    chunk_base_emails: int = SHUFFLE_CHUNK_BASE_EMAILS,
+) -> Tuple[List[str], Dict[str, int]]:
+    """
+    Menghasilkan daftar email vote dan peta {email_lower: base_index}.
+    Mengacak per blok (chunk_base_emails) agar checkpoint progress saat berhenti di tengah jalan tetap presisi.
+    """
+    vote_queue: List[str] = []
+    email_base_map: Dict[str, int] = {}
+    remaining_limit = target_votes if (target_votes is not None and target_votes > 0) else None
+
+    chunk_size = max(1, chunk_base_emails) if shuffle_queue else max(1, len(base_emails))
+    for chunk_start in range(0, len(base_emails), chunk_size):
+        chunk_items: List[str] = []
+        chunk_slice = base_emails[chunk_start: chunk_start + chunk_size]
+        for local_offset, base_email in enumerate(chunk_slice):
+            if remaining_limit is not None and remaining_limit <= 0:
+                break
+            take_count = variants_per_email if remaining_limit is None else min(variants_per_email, remaining_limit)
+            variants = randomize_from_base_email(
+                base_email=base_email,
+                count=take_count,
+                min_number=RANDOM_NUM_MIN,
+                max_number=RANDOM_NUM_MAX
+            )
+            base_idx = chunk_start + local_offset
+            for v in variants:
+                email_base_map[v.lower()] = base_idx
+            chunk_items.extend(variants)
+            if remaining_limit is not None:
+                remaining_limit -= len(variants)
+
+        if shuffle_queue and len(chunk_items) > 1:
+            random.shuffle(chunk_items)
+        vote_queue.extend(chunk_items)
+
+        if remaining_limit is not None and remaining_limit <= 0:
+            break
+
+    return vote_queue, email_base_map
+
+
 def prepare_vote_queue(
     base_emails: List[str],
     variants_per_email: int = VARIANTS_PER_EMAIL,
-    shuffle_queue: bool = False
+    shuffle_queue: bool = False,
+    target_votes: Optional[int] = None,
 ) -> List[str]:
-    """
-    Menghasilkan daftar email vote dari email dasar dengan variasi angka acak 1-100.
-    Jika shuffle_queue=True (mode 100x), seluruh antrean vote akan diacak urutannya.
-    """
-    vote_queue: List[str] = []
-    for base_email in base_emails:
-        variants = randomize_from_base_email(
-            base_email=base_email,
-            count=variants_per_email,
-            min_number=RANDOM_NUM_MIN,
-            max_number=RANDOM_NUM_MAX
-        )
-        vote_queue.extend(variants)
-
-    if shuffle_queue:
-        random.shuffle(vote_queue)
-
+    """Wrapper kompatibilitas untuk menghasilkan daftar email vote."""
+    vote_queue, _ = prepare_vote_queue_with_map(
+        base_emails=base_emails,
+        variants_per_email=variants_per_email,
+        shuffle_queue=shuffle_queue,
+        target_votes=target_votes,
+    )
     return vote_queue
 
 
@@ -1225,8 +1396,12 @@ def execute_menu_mode(
     auto_confirm: bool = False,
     allow_non_id: bool = False,
     tg_mode: bool = False,
+    target_votes: Optional[int] = None,
+    duration_hours: float = 0.0,
+    max_consecutive_fail: int = DEFAULT_MAX_CONSECUTIVE_FAIL,
+    run_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Menjalankan mode 10x, 100x, atau 1000x dengan validasi & UI widescreen 80 kolom."""
+    """Menjalankan pengiriman survei (preset atau kustom + durasi) dengan validasi & checkpoint."""
     ip_info = verify_indonesian_ip(allow_non_id=allow_non_id)
     if not tg_mode:
         print(f" {GREEN}[IP GUARD] OK -> {ip_info.get('ip')} ({ip_info.get('country')} - {ip_info.get('city')}){RESET}")
@@ -1245,7 +1420,8 @@ def execute_menu_mode(
             f"(dibutuhkan {base_email_count}).{RESET}"
         )
 
-    total_votes = len(selected_bases) * VARIANTS_PER_EMAIL
+    max_possible_votes = len(selected_bases) * VARIANTS_PER_EMAIL
+    total_votes = min(target_votes, max_possible_votes) if (target_votes is not None and target_votes > 0) else max_possible_votes
     start_line = next_idx + 2
     end_line = next_idx + len(selected_bases) + 1
 
@@ -1262,6 +1438,8 @@ def execute_menu_mode(
         print(box_line(f"{BOLD}{CYAN}>> PRE-FLIGHT MISSION BRIEFING :: {mode_label.upper()} <<{RESET}", UI_WIDTH, CYAN, align="center"))
         print(box_sep(UI_WIDTH, CYAN))
         print(box_line(f" {DIM}TARGET VOTES :{RESET} {BOLD}{GREEN}{total_votes} votes{RESET}    {DIM}│  WORKERS :{RESET} {BOLD}{CYAN}{max_workers} parallel threads{RESET}", UI_WIDTH, CYAN))
+        if duration_hours > 0:
+            print(box_line(f" {DIM}DURASI TARGET:{RESET} {BOLD}{YELLOW}{format_duration_hours(duration_hours)}{RESET}", UI_WIDTH, CYAN))
         if len(selected_bases) == 1:
             print(box_line(f" {DIM}SOURCE NODE  :{RESET} Baris {start_line} -> {WHITE}{selected_bases[0]}{RESET}", UI_WIDTH, CYAN))
         else:
@@ -1280,44 +1458,125 @@ def execute_menu_mode(
             print(f"\n {YELLOW}[BATAL] Eksekusi dibatalkan. Progress tidak berubah.{RESET}\n")
             return progress
 
-    vote_queue = prepare_vote_queue(
+    vote_queue, email_base_map = prepare_vote_queue_with_map(
         base_emails=selected_bases,
         variants_per_email=VARIANTS_PER_EMAIL,
-        shuffle_queue=shuffle_queue
+        shuffle_queue=shuffle_queue,
+        target_votes=total_votes,
     )
 
-    summary = batch_process_surveys(
-        emails=vote_queue,
-        base_url=DEFAULT_BASE_URL,
-        delay_between_requests=DELAY_BETWEEN_REQUESTS,
-        max_workers=max_workers,
-        mode_label=mode_label,
-        tg_mode=tg_mode
+    stop_event = threading.Event()
+    saved_success_so_far: int = 0
+    saved_emails_so_far: int = 0
+
+    def persist_progress(completed_now: int, success_now: int, max_touched_idx: int, is_final: bool = False) -> None:
+        nonlocal saved_success_so_far, saved_emails_so_far
+        if is_final and not stop_event.is_set() and completed_now >= len(vote_queue):
+            emails_consumed = len(selected_bases)
+        elif max_touched_idx >= 0:
+            emails_consumed = min(len(selected_bases), max_touched_idx + 1)
+        elif completed_now > 0:
+            emails_consumed = min(len(selected_bases), math.ceil(completed_now / VARIANTS_PER_EMAIL))
+        else:
+            emails_consumed = 0
+
+        emails_consumed = max(saved_emails_so_far, emails_consumed)
+        delta_success = max(0, success_now - saved_success_so_far)
+        if emails_consumed == saved_emails_so_far and delta_success == 0:
+            return
+
+        new_next_idx = next_idx + emails_consumed
+        progress["next_index"] = new_next_idx
+        if emails_consumed > 0:
+            progress["last_email"] = selected_bases[emails_consumed - 1]
+            progress["last_line_number"] = next_idx + emails_consumed + 1
+        progress["total_emails_used"] = new_next_idx
+        progress["total_votes_sent"] = progress.get("total_votes_sent", 0) + delta_success
+        save_progress(progress)
+        saved_success_so_far = success_now
+        saved_emails_so_far = emails_consumed
+
+    prev_sigterm = None
+    prev_sigint = None
+    registered_signals = False
+    if threading.current_thread() is threading.main_thread():
+        def _handle_stop_signal(signum, _frame):
+            stop_event.set()
+            logger.warning(f"Sinyal stop diterima ({signum}). Menyelesaikan request aktif & menyimpan checkpoint...")
+
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop_signal)
+            prev_sigint = signal.signal(signal.SIGINT, _handle_stop_signal)
+            registered_signals = True
+        except Exception:
+            registered_signals = False
+
+    try:
+        summary = batch_process_surveys(
+            emails=vote_queue,
+            base_url=DEFAULT_BASE_URL,
+            delay_between_requests=DELAY_BETWEEN_REQUESTS,
+            max_workers=max_workers,
+            mode_label=mode_label,
+            tg_mode=tg_mode,
+            duration_seconds=max(0.0, float(duration_hours) * 3600.0),
+            stop_event=stop_event,
+            email_base_map=email_base_map,
+            on_checkpoint=lambda done, ok, max_idx: persist_progress(done, ok, max_idx, is_final=False),
+            max_consecutive_fail=max_consecutive_fail,
+        )
+    finally:
+        if registered_signals:
+            try:
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                if prev_sigint is not None:
+                    signal.signal(signal.SIGINT, prev_sigint)
+            except Exception:
+                pass
+
+    # Flush final progress (baik selesai penuh maupun berhenti di tengah jalan)
+    persist_progress(
+        summary.get("attempted", 0),
+        summary.get("success_count", 0),
+        summary.get("max_touched_base_idx", -1),
+        is_final=True,
     )
 
-    # Update progress hanya setelah eksekusi selesai dijalankan
-    new_next_idx = next_idx + len(selected_bases)
-    progress["next_index"] = new_next_idx
-    progress["last_email"] = selected_bases[-1]
-    progress["last_line_number"] = end_line
-    progress["total_emails_used"] = new_next_idx
-    progress["total_votes_sent"] = progress.get("total_votes_sent", 0) + summary.get("success_count", 0)
-    save_progress(progress)
+    if run_meta is not None:
+        run_meta["circuit_breaker_triggered"] = bool(summary.get("circuit_breaker_triggered"))
+        run_meta["circuit_breaker_reason"] = summary.get("circuit_breaker_reason", "")
+        run_meta["stopped_early"] = bool(summary.get("stopped_early"))
+
+    new_next_idx = progress.get("next_index", next_idx)
+    actual_end_line = progress.get("last_line_number") or end_line
+    actual_last_email = progress.get("last_email") or selected_bases[-1]
 
     elapsed = summary["elapsed_seconds"]
     speed = round(summary["attempted"] / elapsed, 2) if elapsed > 0 else 0.0
 
     if tg_mode:
         remaining_emails = max(0, total_available - new_next_idx)
+        if summary.get("circuit_breaker_triggered"):
+            status_label = f"Dihentikan otomatis (Circuit Breaker: {summary.get('circuit_breaker_reason')})"
+        elif summary.get("stopped_early"):
+            status_label = "Dihentikan (checkpoint tersimpan)"
+        else:
+            status_label = "Selesai"
         print()
-        print(f"Selesai: {elapsed:.1f} detik ({speed:.1f} pkt/s)")
-        print(f"Berhasil: {summary['success_count']} | Gagal: {summary['failed_count']}")
+        print(f"{status_label}: {elapsed:.1f} detik ({speed:.2f} pkt/s)")
+        print(f"Terkirim: {summary['attempted']}/{len(vote_queue)} | Berhasil: {summary['success_count']} | Gagal: {summary['failed_count']}")
         print(f"Total Vote: {progress['total_votes_sent']} | Sisa Email: {remaining_emails}")
         return progress
 
     # Stage 5 (v3): AFTER-ACTION REPORT (AAR)
-    is_perfect = summary["failed_count"] == 0
-    mission_status = "OBJECTIVE SECURED" if is_perfect else "PARTIAL COMPLETE (CHECK LOGS)"
+    is_perfect = summary["failed_count"] == 0 and not summary.get("stopped_early")
+    if summary.get("circuit_breaker_triggered"):
+        mission_status = "ABORTED BY CIRCUIT BREAKER (CHECKPOINT SAVED)"
+    elif summary.get("stopped_early"):
+        mission_status = "STOPPED EARLY (CHECKPOINT SAVED)"
+    else:
+        mission_status = "OBJECTIVE SECURED" if is_perfect else "PARTIAL COMPLETE (CHECK LOGS)"
     border_col = C_AMBER if is_perfect else C_RED
 
     print()
@@ -1329,7 +1588,7 @@ def execute_menu_mode(
     print(v3_box_row(f"  {C_GRAY}PACKETS LOGGED :{C_RESET} {C_WHITE}{summary['success_count']:03d}/{summary['attempted']:03d}{C_RESET}  {C_GRAY}(GAGAL: {summary['failed_count']}){C_RESET}", border_col))
     print(v3_box_row(f"  {C_GRAY}VELOCITY       :{C_RESET} {C_AMBER}{speed:.2f} pkt/s{C_RESET}", border_col))
     print(v3_box_row(f"  {C_GRAY}DURATION       :{C_RESET} {C_WHITE}{elapsed:.2f} s{C_RESET}", border_col))
-    print(v3_box_row(f"  {C_GRAY}POSISI AKHIR   :{C_RESET} {C_WHITE}Baris {end_line} -> {selected_bases[-1]}{C_RESET}", border_col))
+    print(v3_box_row(f"  {C_GRAY}POSISI AKHIR   :{C_RESET} {C_WHITE}Baris {actual_end_line} -> {actual_last_email}{C_RESET}", border_col))
 
     if summary.get("failed_items"):
         print(v3_box_sep(C_RED))
@@ -1494,10 +1753,25 @@ def print_welcome_banner():
     print(box_line(f"{BOLD}{MAGENTA}<< ADE7-OPS v2.5 :: HIGH-VELOCITY COMMAND CENTER >>{RESET}", UI_WIDTH, GREEN, align="center"))
 
 
+def compute_workers_for_run(target_votes: int, duration_hours: float) -> int:
+    """Hitung jumlah worker optimal berdasarkan kecepatan target."""
+    if target_votes <= 1:
+        return 1
+    if duration_hours > 0:
+        rate_per_sec = target_votes / (duration_hours * 3600.0)
+        return min(20, max(2, int(math.ceil(rate_per_sec * 4.0))))
+    if target_votes <= 100:
+        return 10
+    return 25
+
+
 def main():
     """Menampilkan menu utama interaktif widescreen (80 kolom) ala hacker, atau mode CLI non-interaktif."""
     parser = argparse.ArgumentParser(description="Skytrax Survey Submitter")
-    parser.add_argument("--mode", type=int, choices=[10, 100, 1000], help="Mode non-interaktif (10, 100, atau 1000 votes)")
+    parser.add_argument("--mode", type=int, choices=[10, 100, 1000], help="Mode preset lama (10, 100, atau 1000 votes)")
+    parser.add_argument("--count", type=int, help=f"Jumlah vote kustom (1-{MAX_CUSTOM_VOTES})")
+    parser.add_argument("--duration-hours", type=float, default=0.0, help=f"Durasi voting dalam jam (0=burst, atau {int(MIN_DURATION_HOURS)}-{int(MAX_DURATION_HOURS)})")
+    parser.add_argument("--max-consecutive-fail", type=int, default=DEFAULT_MAX_CONSECUTIVE_FAIL, help=f"Batas gagal berturut-turut sebelum auto-stop (default {DEFAULT_MAX_CONSECUTIVE_FAIL}, 0=nonaktif)")
     parser.add_argument("--yes", action="store_true", help="Lewati konfirmasi interaktif")
     parser.add_argument("--allow-non-id", action="store_true", help="Izinkan IP non-Indonesia (hanya untuk tes)")
     parser.add_argument("--tg", action="store_true", help="Format output ringkas untuk Telegram")
@@ -1506,13 +1780,22 @@ def main():
     all_emails = load_emails_from_file(EMAIL_SOURCE_FILE)
     progress = load_progress()
 
-    if args.mode is not None:
-        if args.mode == 10:
-            base_email_count, shuffle_queue, mode_label, workers = 1, False, "10x Vote", 10
-        elif args.mode == 100:
-            base_email_count, shuffle_queue, mode_label, workers = 10, True, "100x Vote", 10
-        else:
-            base_email_count, shuffle_queue, mode_label, workers = 100, True, "1000x Vote [HEAVY]", 25
+    requested_votes = args.count if args.count is not None else args.mode
+    if requested_votes is not None:
+        if requested_votes < 1 or requested_votes > MAX_CUSTOM_VOTES:
+            print(f"\n {RED}[!] Jumlah vote harus antara 1 sampai {MAX_CUSTOM_VOTES}.{RESET}\n")
+            sys.exit(2)
+        duration_hours = float(args.duration_hours or 0.0)
+        if duration_hours < 0 or (duration_hours > 0 and (duration_hours < MIN_DURATION_HOURS or duration_hours > MAX_DURATION_HOURS)):
+            print(f"\n {RED}[!] Durasi harus 0 (burst) atau antara {int(MIN_DURATION_HOURS)}-{int(MAX_DURATION_HOURS)} jam.{RESET}\n")
+            sys.exit(2)
+
+        base_email_count = math.ceil(requested_votes / VARIANTS_PER_EMAIL)
+        shuffle_queue = base_email_count > 1
+        workers = compute_workers_for_run(requested_votes, duration_hours)
+        dur_suffix = f" ({format_duration_hours(duration_hours)})" if duration_hours > 0 else ""
+        mode_label = f"{requested_votes}x Vote{dur_suffix}"
+        run_meta: Dict[str, Any] = {}
         try:
             execute_menu_mode(
                 all_emails=all_emails,
@@ -1525,10 +1808,16 @@ def main():
                 auto_confirm=args.yes,
                 allow_non_id=args.allow_non_id,
                 tg_mode=args.tg,
+                target_votes=requested_votes,
+                duration_hours=duration_hours,
+                max_consecutive_fail=max(0, int(args.max_consecutive_fail)),
+                run_meta=run_meta,
             )
         except Exception as exc:
             print(f"\n {RED}[!] {exc}{RESET}\n")
             sys.exit(2)
+        if run_meta.get("circuit_breaker_triggered"):
+            sys.exit(3)
         return
 
     run_boot_sequence(len(all_emails))
@@ -1552,10 +1841,11 @@ def main():
 
         print(box_sep(UI_WIDTH, GREEN))
         print(box_line(f" {BOLD}{WHITE}SELECT EXECUTION VECTOR:{RESET}", UI_WIDTH, GREEN))
-        print(box_line(f"  {BOLD}{GREEN}▸{RESET} {WHITE}10x   BURST VECTOR{RESET}  {DIM}│{RESET} {CYAN}10 threads{RESET}  {DIM}│{RESET}  1 base email  (10 votes)", UI_WIDTH, GREEN))
-        print(box_line(f"  {BOLD}{GREEN}▸{RESET} {WHITE}100x  STORM VECTOR{RESET}  {DIM}│{RESET} {CYAN}10 threads{RESET}  {DIM}│{RESET} 10 base emails (100 votes)", UI_WIDTH, GREEN))
-        print(box_line(f"  {BOLD}{RED}▸{RESET} {YELLOW}1000x OVERDRIVE{RESET}     {DIM}│{RESET} {RED}25 threads{RESET}  {DIM}│{RESET} 100 base emails {RED}[MATRIX AUTH]{RESET}", UI_WIDTH, GREEN))
-        print(box_line(f"  {DIM}▸ EXIT TERMINAL{RESET}", UI_WIDTH, GREEN))
+        print(box_line(f"  {BOLD}{GREEN}▸{RESET} {WHITE}[1] 10x   BURST VECTOR{RESET}  {DIM}│{RESET} {CYAN}10 threads{RESET}  {DIM}│{RESET}  1 base email  (10 votes)", UI_WIDTH, GREEN))
+        print(box_line(f"  {BOLD}{GREEN}▸{RESET} {WHITE}[2] 100x  STORM VECTOR{RESET}  {DIM}│{RESET} {CYAN}10 threads{RESET}  {DIM}│{RESET} 10 base emails (100 votes)", UI_WIDTH, GREEN))
+        print(box_line(f"  {BOLD}{RED}▸{RESET} {YELLOW}[3] 1000x OVERDRIVE{RESET}     {DIM}│{RESET} {RED}25 threads{RESET}  {DIM}│{RESET} 100 base emails {RED}[MATRIX AUTH]{RESET}", UI_WIDTH, GREEN))
+        print(box_line(f"  {BOLD}{CYAN}▸{RESET} {WHITE}[4] CUSTOM VECTOR{RESET}       {DIM}│{RESET} {YELLOW}1-10.000{RESET}    {DIM}│{RESET} Durasi 0 (burst) / 1-5 jam", UI_WIDTH, GREEN))
+        print(box_line(f"  {DIM}▸ [0] EXIT TERMINAL{RESET}", UI_WIDTH, GREEN))
         print(box_bottom(UI_WIDTH, GREEN))
 
         choice = input(f" {BOLD}{GREEN}root@Ade7asli:~#{RESET} ").strip()
@@ -1590,11 +1880,50 @@ def main():
                 max_workers=25,
                 require_matrix_auth=True
             )
+        elif choice == "4":
+            raw_count = input(f" {CYAN}[CUSTOM]{RESET} Masukkan jumlah vote (1-{MAX_CUSTOM_VOTES}, atau 'batal'): ").strip().lower()
+            if raw_count in ("", "batal", "0"):
+                continue
+            try:
+                custom_votes = int(raw_count.replace(".", "").replace(",", ""))
+            except ValueError:
+                print(f"\n {RED}[!] Jumlah vote tidak valid.{RESET}\n")
+                continue
+            if custom_votes < 1 or custom_votes > MAX_CUSTOM_VOTES:
+                print(f"\n {RED}[!] Jumlah vote harus 1 sampai {MAX_CUSTOM_VOTES}.{RESET}\n")
+                continue
+
+            raw_dur = input(f" {CYAN}[CUSTOM]{RESET} Masukkan durasi jam (0=burst, atau {int(MIN_DURATION_HOURS)}-{int(MAX_DURATION_HOURS)} jam, atau 'batal'): ").strip().lower()
+            if raw_dur in ("", "batal"):
+                continue
+            try:
+                custom_hours = float(raw_dur.replace(",", "."))
+            except ValueError:
+                print(f"\n {RED}[!] Durasi jam tidak valid.{RESET}\n")
+                continue
+            if custom_hours < 0 or (custom_hours > 0 and (custom_hours < MIN_DURATION_HOURS or custom_hours > MAX_DURATION_HOURS)):
+                print(f"\n {RED}[!] Durasi harus 0 (burst) atau {int(MIN_DURATION_HOURS)}-{int(MAX_DURATION_HOURS)} jam.{RESET}\n")
+                continue
+
+            custom_bases = math.ceil(custom_votes / VARIANTS_PER_EMAIL)
+            custom_workers = compute_workers_for_run(custom_votes, custom_hours)
+            dur_tag = f" ({format_duration_hours(custom_hours)})" if custom_hours > 0 else " (Burst)"
+            progress = execute_menu_mode(
+                all_emails=all_emails,
+                progress=progress,
+                base_email_count=custom_bases,
+                shuffle_queue=custom_bases > 1,
+                mode_label=f"{custom_votes}x Custom{dur_tag}",
+                max_workers=custom_workers,
+                require_matrix_auth=False,
+                target_votes=custom_votes,
+                duration_hours=custom_hours,
+            )
         elif choice == "0":
             print(f"\n {CYAN}[*] Session terminated. Goodbye Ade7asli.{RESET}\n")
             break
         else:
-            print(f"\n {RED}[!] Pilihan tidak valid. Ketik 1, 2, 3, atau 0.{RESET}\n")
+            print(f"\n {RED}[!] Pilihan tidak valid. Ketik 1, 2, 3, 4, atau 0.{RESET}\n")
 
 
 if __name__ == "__main__":

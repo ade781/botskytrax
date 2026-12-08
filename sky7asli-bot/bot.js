@@ -3,7 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 
 function loadEnvFile(envPath) {
   if (!fs.existsSync(envPath)) return;
@@ -36,6 +36,7 @@ const AGY_BIN = process.env.AGY_BIN || '/usr/local/bin/agy';
 const BOTSKYTRAX_DIR = process.env.BOTSKYTRAX_DIR || path.resolve(__dirname, '..');
 const PYTHON_BIN = process.env.PYTHON_BIN || 'python3';
 const STATE_PATH = path.join(__dirname, 'state.json');
+const TRAX_RUN_STATE_PATH = path.join(__dirname, 'trax_run_state.json');
 
 if (!BOT_TOKEN || !ALLOWED_USER_ID) {
   console.error('[FATAL] TELEGRAM_BOT_TOKEN dan ALLOWED_USER_ID wajib diisi di .env');
@@ -50,6 +51,132 @@ const SUPABASE_ANON_KEY =
   'UDL98uwq_ltqP2NaXqUYrjL16ZC60J5aZ9ko5t4pu1U';
 const BOOSTER_OPTIONS = ['Booster 1', 'Booster 2', 'Booster 3', 'Booster 4', 'Booster 5'];
 const STAKEHOLDER_LIMIT = 1000;
+const TRAX_MAX_VOTES = 10000;
+const TRAX_MIN_HOURS = 1;
+const TRAX_MAX_HOURS = 5;
+const TRAX_VARIANTS_PER_EMAIL = 10;
+const TRAX_WIZARD_TTL_MS = 5 * 60 * 1000;
+const TRAX_INITIAL_UPDATE_MS = 15 * 1000;
+const TRAX_HEARTBEAT_MS = 60 * 1000;
+const VOTE_HEARTBEAT_MS = 2500;
+const TRAX_MAX_CONSECUTIVE_FAIL = Number.isFinite(Number(process.env.TRAX_MAX_CONSECUTIVE_FAIL))
+  ? Math.max(0, Number(process.env.TRAX_MAX_CONSECUTIVE_FAIL))
+  : 20;
+
+function shouldAllowNonId() {
+  const raw = (process.env.TRAX_ALLOW_NON_ID || '').trim().toLowerCase();
+  if (raw) {
+    return ['1', 'true', 'yes', 'on'].includes(raw);
+  }
+  return !(process.env.SKY_PROXY || '').trim();
+}
+
+function checkOutboundIpViaPython(timeoutMs = 7000) {
+  return new Promise((resolve) => {
+    const guardPath = path.join(BOTSKYTRAX_DIR, 'proxy_guard.py');
+    execFile(
+      PYTHON_BIN,
+      [guardPath, '--allow-non-id'],
+      { cwd: BOTSKYTRAX_DIR, timeout: timeoutMs },
+      (err, stdout) => {
+        const out = String(stdout || '').trim();
+        if (out) {
+          try {
+            const parsed = JSON.parse(out.split(/\r?\n/).pop());
+            resolve(parsed);
+            return;
+          } catch { }
+        }
+        resolve({ error: err ? err.message : 'Gagal membaca output proxy_guard.py' });
+      }
+    );
+  });
+}
+
+function loadTraxRunState() {
+  try {
+    if (fs.existsSync(TRAX_RUN_STATE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(TRAX_RUN_STATE_PATH, 'utf8'));
+      if (parsed && typeof parsed === 'object' && parsed.active) {
+        return parsed;
+      }
+    }
+  } catch (err) {
+    console.warn('[TraxRunState] Gagal baca:', err.message);
+  }
+  return null;
+}
+
+function saveTraxRunState(data) {
+  try {
+    const tmpPath = `${TRAX_RUN_STATE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmpPath, TRAX_RUN_STATE_PATH);
+  } catch (err) {
+    console.warn('[TraxRunState] Gagal simpan:', err.message);
+  }
+}
+
+function clearTraxRunState() {
+  try {
+    if (fs.existsSync(TRAX_RUN_STATE_PATH)) {
+      fs.unlinkSync(TRAX_RUN_STATE_PATH);
+    }
+  } catch (err) {
+    console.warn('[TraxRunState] Gagal hapus:', err.message);
+  }
+}
+
+function computeResumePlan(saved) {
+  if (!saved || !saved.active) return null;
+  const targetCount = Number(saved.targetCount || 0);
+  const done = Number(saved.done || 0);
+  const remainingVotes = Math.max(0, targetCount - done);
+  if (remainingVotes <= 0) return null;
+
+  const origHours = Number(saved.durationHours || 1) || 1;
+  const ratio = targetCount > 0 ? remainingVotes / targetCount : 1;
+  const proportional = Math.round(origHours * ratio * 2) / 2;
+  const remainingHours = Math.max(TRAX_MIN_HOURS, Math.min(TRAX_MAX_HOURS, proportional || TRAX_MIN_HOURS));
+
+  return {
+    targetCount,
+    done,
+    ok: Number(saved.ok || 0),
+    fail: Number(saved.fail || 0),
+    remainingVotes,
+    remainingHours,
+    reason: saved.reason || 'restart',
+    circuitBreakerReason: saved.circuitBreakerReason || '',
+    chatId: saved.chatId || ALLOWED_USER_ID,
+  };
+}
+
+function buildTraxResumePromptPayload(plan) {
+  const reasonLabel = plan.reason === 'circuit_breaker'
+    ? `Auto-stop Circuit Breaker (${plan.circuitBreakerReason || 'gagal beruntun'})`
+    : plan.reason === 'error'
+      ? 'Terhenti karena error proses'
+      : 'Terhenti karena bot / VPS restart';
+
+  const lines = [
+    '♻️ Sesi Skytrax Terhenti Terdeteksi',
+    `Penyebab : ${reasonLabel}`,
+    `Progres  : ${plan.done.toLocaleString('id-ID')} / ${plan.targetCount.toLocaleString('id-ID')} (Berhasil: ${plan.ok.toLocaleString('id-ID')}, Gagal: ${plan.fail.toLocaleString('id-ID')})`,
+    `Sisa     : ${plan.remainingVotes.toLocaleString('id-ID')} votes (estimasi durasi: ${formatDurationHours(plan.remainingHours)})`,
+    '',
+    'Mau lanjutkan sisa vote ini? (Akan masuk ke layar konfirmasi dulu agar bisa cek IP / ubah jam)',
+  ];
+  return {
+    text: lines.join('\n'),
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: `▶️ Lanjutkan Sisa (${plan.remainingVotes.toLocaleString('id-ID')} vote / ${formatDurationHours(plan.remainingHours)})`, callback_data: 'trax_resume:confirm' }],
+        [{ text: '🗑️ Abaikan', callback_data: 'trax_resume:dismiss' }],
+      ],
+    },
+  };
+}
 
 function loadState() {
   try {
@@ -75,8 +202,90 @@ function saveState(st) {
 }
 
 const state = loadState();
-let activeJob = null; // { kind: 'vote'|'agy', child, startedAt, label, cancelled }
+const activeJobs = {
+  trax: null,
+  vote: null,
+  agy: null,
+};
+let traxWizard = null; // { chatId, messageId, step: 'count'|'duration'|'confirm', count, durationHours, expiresAt }
 let updateOffset = 0;
+
+function getRunningJobs() {
+  return Object.entries(activeJobs).filter(([, job]) => Boolean(job));
+}
+
+function getActiveWizard(chatId) {
+  if (!traxWizard) return null;
+  if (Date.now() > traxWizard.expiresAt) {
+    traxWizard = null;
+    return null;
+  }
+  if (chatId && traxWizard.chatId !== chatId) return null;
+  return traxWizard;
+}
+
+function clearTraxWizard() {
+  traxWizard = null;
+}
+
+function formatElapsed(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours} jam ${mins} menit`;
+  }
+  if (mins > 0) {
+    return `${mins} menit ${secs} detik`;
+  }
+  return `${secs} detik`;
+}
+
+function formatDurationHours(hours) {
+  const num = Number(hours) || 0;
+  if (Number.isInteger(num)) return `${num} jam`;
+  return `${Number(num.toFixed(2))} jam`;
+}
+
+function formatWibTime(epochMs) {
+  const d = new Date(epochMs + 7 * 60 * 60 * 1000);
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm} WIB`;
+}
+
+function renderProgressBar(done, total, width = 12) {
+  const safeTotal = Math.max(1, Number(total) || 1);
+  const clamped = Math.max(0, Math.min(safeTotal, Number(done) || 0));
+  const ratio = clamped / safeTotal;
+  const filled = Math.round(ratio * width);
+  const pct = (ratio * 100).toFixed(1);
+  return `[${'█'.repeat(filled)}${'░'.repeat(width - filled)}] ${pct}%`;
+}
+
+function parseVoteCountInput(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  let normalized = trimmed.replace(/\s+/g, '');
+  if (/^\d{1,3}([.,]\d{3})+$/.test(normalized)) {
+    normalized = normalized.replace(/[.,]/g, '');
+  }
+  if (!/^\d+$/.test(normalized)) return null;
+  const num = Number(normalized);
+  if (!Number.isSafeInteger(num)) return null;
+  return num;
+}
+
+function parseDurationHoursInput(raw) {
+  let trimmed = String(raw || '').trim().toLowerCase();
+  trimmed = trimmed.replace(/\s*(jam|j|hours?|hrs?|h)\s*$/i, '').trim();
+  trimmed = trimmed.replace(',', '.');
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return null;
+  return Math.round(num * 100) / 100;
+}
 
 function stripAnsi(str) {
   return String(str || '').replace(
@@ -217,7 +426,7 @@ function buildTargetMenuPayload(statusData) {
   };
 }
 
-async function editText(chatId, messageId, text) {
+async function editText(chatId, messageId, text, extra = {}) {
   const clean = stripAnsi(text).trim() || '(Kosong)';
   const clipped = clean.length > 4000 ? clean.slice(0, 3990) + '\n...' : clean;
   try {
@@ -226,6 +435,7 @@ async function editText(chatId, messageId, text) {
       message_id: messageId,
       text: clipped,
       disable_web_page_preview: true,
+      ...extra,
     });
   } catch (err) {
     if (!String(err.message).includes('message is not modified')) {
@@ -234,14 +444,105 @@ async function editText(chatId, messageId, text) {
   }
 }
 
-function spawnPythonTask({ kind, label, scriptRelPath, args, chatId }) {
+function buildTraxLiveText(job, stdoutBuf) {
+  const now = Date.now();
+  const elapsedMs = now - job.startedAt;
+  const total = job.total || job.targetCount || 0;
+  const done = job.done || 0;
+  const ok = job.ok || 0;
+  const fail = job.fail || 0;
+  const durMs = (job.durationHours || 0) * 3600 * 1000;
+  const remainingMs = durMs > 0 ? Math.max(0, durMs - elapsedMs) : 0;
+  const speedPerMin = elapsedMs >= 5000 ? (done / (elapsedMs / 60000)).toFixed(1) : '0.0';
+
+  const lines = [
+    `[${job.label}] Berjalan`,
+    `⏱️ Berjalan: ${formatElapsed(elapsedMs)}${durMs > 0 ? ` / ${formatDurationHours(job.durationHours)}` : ''}`,
+  ];
+  if (durMs > 0) {
+    lines.push(`⏳ Est. Sisa: ${formatElapsed(remainingMs)} (selesai ~${formatWibTime(job.startedAt + durMs)})`);
+  }
+  if (total > 0) {
+    lines.push(`📊 Progres: ${done.toLocaleString('id-ID')} / ${total.toLocaleString('id-ID')} ${renderProgressBar(done, total)}`);
+    lines.push(`✅ Berhasil: ${ok.toLocaleString('id-ID')} | ❌ Gagal: ${fail.toLocaleString('id-ID')} | ⚡ ~${speedPerMin}/menit`);
+  }
+  const tail = stripAnsi(stdoutBuf).trim().split('\n').slice(-8).join('\n');
+  if (tail) {
+    lines.push('', tail);
+  } else {
+    lines.push('', 'Menunggu output...');
+  }
+  lines.push('', '(Update tiap 1 menit • Pantau cepat: /traxstatus)');
+  return lines.join('\n');
+}
+
+function spawnPythonTask({ kind, label, scriptRelPath, args, chatId, meta = {} }) {
   return new Promise(async (resolve) => {
-    const statusMsg = await sendText(chatId, `[${label}] Memulai...`);
-    const scriptPath = path.join(BOTSKYTRAX_DIR, scriptRelPath);
     const startedAt = Date.now();
+    const job = {
+      kind,
+      child: null,
+      starting: true,
+      startedAt,
+      label,
+      cancelled: false,
+      targetCount: Number(meta.targetCount || 0),
+      durationHours: Number(meta.durationHours || 0),
+      done: 0,
+      total: Number(meta.targetCount || 0),
+      ok: 0,
+      fail: 0,
+      circuitBreakerReason: null,
+      statusMessageId: null,
+    };
+    activeJobs[kind] = job;
+
+    const persistRunState = (reason = 'running') => {
+      if (kind !== 'trax') return;
+      saveTraxRunState({
+        active: true,
+        chatId,
+        label,
+        targetCount: job.total || job.targetCount,
+        durationHours: job.durationHours,
+        startedAt,
+        done: job.done,
+        ok: job.ok,
+        fail: job.fail,
+        reason,
+        circuitBreakerReason: job.circuitBreakerReason || '',
+        updatedAt: Date.now(),
+      });
+    };
+
+    if (kind === 'trax') {
+      persistRunState('running');
+    }
+
+    let statusMsg = null;
+    try {
+      statusMsg = await sendText(chatId, `[${label}] Memulai...`);
+      job.statusMessageId = statusMsg ? statusMsg.message_id : null;
+    } catch (err) {
+      activeJobs[kind] = null;
+      console.error(`[${kind} sendText start]`, err.message);
+      resolve();
+      return;
+    }
+
+    if (job.cancelled) {
+      activeJobs[kind] = null;
+      if (statusMsg) {
+        await editText(chatId, statusMsg.message_id, `[${label}] Dibatalkan sebelum mulai.`);
+      }
+      resolve();
+      return;
+    }
+
+    const scriptPath = path.join(BOTSKYTRAX_DIR, scriptRelPath);
     let stdoutBuf = '';
     let stderrBuf = '';
-    let liveProg = '';
+    let stderrCarry = '';
 
     const child = spawn(PYTHON_BIN, ['-u', scriptPath, ...args], {
       cwd: path.dirname(scriptPath),
@@ -249,67 +550,170 @@ function spawnPythonTask({ kind, label, scriptRelPath, args, chatId }) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    activeJob = { kind, child, startedAt, label, cancelled: false };
+    job.child = child;
+    job.starting = false;
 
     child.stdout.on('data', (chunk) => {
       stdoutBuf += chunk.toString('utf8');
       if (stdoutBuf.length > 24000) stdoutBuf = stdoutBuf.slice(-16000);
     });
+
     child.stderr.on('data', (chunk) => {
-      let txt = chunk.toString('utf8');
-      const progMatches = [...txt.matchAll(/__TG_PROG__:(\d+\/\d+)/g)];
-      if (progMatches.length > 0) {
-        liveProg = progMatches[progMatches.length - 1][1];
-        txt = txt.replace(/__TG_PROG__:\d+\/\d+\r?\n?/g, '');
+      const combined = stderrCarry + chunk.toString('utf8');
+      const lines = combined.split(/\r?\n/);
+      stderrCarry = lines.pop() || '';
+      const kept = [];
+      for (const line of lines) {
+        const mFull = line.match(/^__TG_PROG__:(\d+)\/(\d+)\|(\d+)\|(\d+)$/);
+        if (mFull) {
+          job.done = Number(mFull[1]);
+          job.total = Number(mFull[2]);
+          job.ok = Number(mFull[3]);
+          job.fail = Number(mFull[4]);
+          continue;
+        }
+        const mShort = line.match(/^__TG_PROG__:(\d+)\/(\d+)$/);
+        if (mShort) {
+          job.done = Number(mShort[1]);
+          job.total = Number(mShort[2]);
+          continue;
+        }
+        const mAlert = line.match(/^__TG_ALERT__:([^|]+)\|(.*)$/);
+        if (mAlert) {
+          const alertKind = mAlert[1].trim();
+          const alertMsg = mAlert[2].trim();
+          if (alertKind === 'CIRCUIT_BREAKER') {
+            job.circuitBreakerReason = alertMsg;
+            persistRunState('circuit_breaker');
+            sendText(
+              chatId,
+              [
+                `⚠️ CIRCUIT BREAKER AKTIF — [${label}]`,
+                `Penyebab: ${alertMsg}`,
+                `Progres saat berhenti: ${job.done.toLocaleString('id-ID')}/${(job.total || job.targetCount).toLocaleString('id-ID')} (Berhasil: ${job.ok.toLocaleString('id-ID')}, Gagal: ${job.fail.toLocaleString('id-ID')})`,
+                'Proses dihentikan otomatis agar tidak buang stok email. Menyimpan checkpoint...',
+              ].join('\n')
+            ).catch((err) => console.warn('[TG alert]', err.message));
+          }
+          continue;
+        }
+        kept.push(line);
       }
-      if (txt) {
-        stderrBuf += txt;
+      if (kept.length > 0) {
+        stderrBuf += kept.join('\n') + '\n';
         if (stderrBuf.length > 8000) stderrBuf = stderrBuf.slice(-4000);
       }
     });
 
-    const heartbeat = setInterval(() => {
-      if (!activeJob || activeJob.child !== child) return;
-      const elapsed = Math.round((Date.now() - startedAt) / 1000);
-      const tail = stripAnsi(stdoutBuf).trim().split('\n').slice(kind === 'trax' ? -12 : -6).join('\n');
-      const progLine = kind === 'trax' && liveProg ? `\nTerkirim: ${liveProg}` : '';
-      editText(
-        chatId,
-        statusMsg.message_id,
-        `[${label}] Berjalan (${elapsed}s)...${progLine}\n\n${tail || 'Menunggu output...'}`
-      );
-    }, 2500);
+    const pushHeartbeat = () => {
+      if (activeJobs[kind] !== job || !statusMsg) return;
+      if (kind === 'trax') {
+        persistRunState('running');
+        editText(chatId, statusMsg.message_id, buildTraxLiveText(job, stdoutBuf));
+      } else {
+        const elapsed = Math.round((Date.now() - startedAt) / 1000);
+        const tail = stripAnsi(stdoutBuf).trim().split('\n').slice(-6).join('\n');
+        editText(
+          chatId,
+          statusMsg.message_id,
+          `[${label}] Berjalan (${elapsed}s)...\n\n${tail || 'Menunggu output...'}`
+        );
+      }
+    };
+
+    let initialTimer = null;
+    if (kind === 'trax') {
+      initialTimer = setTimeout(pushHeartbeat, TRAX_INITIAL_UPDATE_MS);
+    }
+    const heartbeat = setInterval(
+      pushHeartbeat,
+      kind === 'trax' ? TRAX_HEARTBEAT_MS : VOTE_HEARTBEAT_MS
+    );
+
+    const clearTimers = () => {
+      if (initialTimer) clearTimeout(initialTimer);
+      clearInterval(heartbeat);
+    };
 
     child.on('error', async (err) => {
-      clearInterval(heartbeat);
-      activeJob = null;
+      clearTimers();
+      if (activeJobs[kind] === job) activeJobs[kind] = null;
+      if (kind === 'trax') clearTraxRunState();
       await sendText(chatId, `[${label}] Error menjalankan proses: ${err.message}`);
       resolve();
     });
 
     child.on('close', async (code) => {
-      clearInterval(heartbeat);
-      const wasCancelled = Boolean(activeJob && activeJob.cancelled);
-      activeJob = null;
-      const elapsed = Math.round((Date.now() - startedAt) / 1000);
+      clearTimers();
+      const wasCancelled = Boolean(job.cancelled);
+      if (activeJobs[kind] === job) activeJobs[kind] = null;
+      const elapsedMs = Date.now() - startedAt;
+      const elapsedLabel = formatElapsed(elapsedMs);
+
+      const cleanOut = stripAnsi(stdoutBuf).trim();
+      const errTail = stripAnsi(stderrBuf + stderrCarry).trim().split('\n').slice(-6).join('\n');
 
       if (wasCancelled) {
-        await editText(chatId, statusMsg.message_id, `[${label}] Dihentikan oleh pengguna (${elapsed}s).`);
+        if (kind === 'trax') clearTraxRunState();
+        const cancelLines = [
+          `[${label}] Dihentikan oleh pengguna (${elapsedLabel}).`,
+          kind === 'trax' && job.total > 0
+            ? `Terkirim: ${job.done.toLocaleString('id-ID')}/${job.total.toLocaleString('id-ID')} (Berhasil: ${job.ok.toLocaleString('id-ID')}, Gagal: ${job.fail.toLocaleString('id-ID')})`
+            : '',
+          kind === 'trax' ? 'Checkpoint progress.json telah disimpan.' : '',
+        ].filter(Boolean).join('\n');
+        if (statusMsg) {
+          await editText(chatId, statusMsg.message_id, cancelLines);
+        }
+        if (kind === 'trax') {
+          await sendText(chatId, cancelLines);
+        }
         resolve();
         return;
       }
 
-      const cleanOut = stripAnsi(stdoutBuf).trim();
+      const isCircuitBreaker = Boolean(job.circuitBreakerReason) || code === 3;
       const tail = kind === 'trax'
-        ? (cleanOut.length > 3600 ? cleanOut.slice(-3600) : cleanOut)
+        ? (cleanOut.length > 3500 ? cleanOut.slice(-3500) : cleanOut)
         : cleanOut.split('\n').slice(-18).join('\n');
-      const errTail = stripAnsi(stderrBuf).trim().split('\n').slice(-6).join('\n');
       const header = code === 0
-        ? `[${label}] SELESAI (${elapsed}s)`
-        : `[${label}] GAGAL (exit ${code}, ${elapsed}s)`;
+        ? `[${label}] SELESAI (${elapsedLabel})`
+        : isCircuitBreaker
+          ? `[${label}] DIHENTIKAN OTOMATIS — CIRCUIT BREAKER (${elapsedLabel})`
+          : `[${label}] GAGAL (exit ${code}, ${elapsedLabel})`;
       const body = [header, tail, errTail ? `STDERR:\n${errTail}` : ''].filter(Boolean).join('\n\n');
       if (kind === 'trax') {
-        await editText(chatId, statusMsg.message_id, body);
+        if (statusMsg) {
+          await editText(chatId, statusMsg.message_id, body);
+        }
+        if (code === 0) {
+          clearTraxRunState();
+          if (elapsedMs >= 60 * 1000) {
+            const shortNotice = [
+              header,
+              job.total > 0
+                ? `Terkirim: ${job.done.toLocaleString('id-ID')}/${job.total.toLocaleString('id-ID')} | Berhasil: ${job.ok.toLocaleString('id-ID')} | Gagal: ${job.fail.toLocaleString('id-ID')}`
+                : '',
+            ].filter(Boolean).join('\n');
+            await sendText(chatId, shortNotice);
+          }
+        } else if (isCircuitBreaker || (job.done > 0 && job.done < (job.total || job.targetCount))) {
+          persistRunState(isCircuitBreaker ? 'circuit_breaker' : 'error');
+          const saved = loadTraxRunState();
+          const plan = computeResumePlan(saved);
+          if (plan) {
+            const resumePrompt = buildTraxResumePromptPayload(plan);
+            await sendText(chatId, resumePrompt.text, { reply_markup: resumePrompt.reply_markup });
+          }
+        } else {
+          clearTraxRunState();
+          const failNotice = [
+            header,
+            cleanOut ? cleanOut.split('\n').slice(-5).join('\n') : '',
+            errTail ? `Error:\n${errTail}` : '',
+          ].filter(Boolean).join('\n\n');
+          await sendText(chatId, failNotice);
+        }
       } else {
         await sendText(chatId, body);
       }
@@ -342,11 +746,29 @@ function parseAgyJsonOutput(stdoutRaw, stderrRaw) {
 
 function runAgyPrompt(promptText, chatId) {
   return new Promise(async (resolve) => {
-    const statusMsg = await sendText(chatId, '[agy] Memproses...');
+    const startedAt = Date.now();
+    const job = { kind: 'agy', child: null, starting: true, startedAt, label: 'agy', cancelled: false };
+    activeJobs.agy = job;
+
+    let statusMsg = null;
+    try {
+      statusMsg = await sendText(chatId, '[agy] Memproses...');
+    } catch (err) {
+      activeJobs.agy = null;
+      resolve();
+      return;
+    }
+
+    if (job.cancelled) {
+      activeJobs.agy = null;
+      await editText(chatId, statusMsg.message_id, '[agy] Dibatalkan.');
+      resolve();
+      return;
+    }
+
     const args = ['-p', promptText, '--dangerously-skip-permissions', '--output-format', 'json'];
     if (state.hasAgySession) args.push('-c');
 
-    const startedAt = Date.now();
     let stdoutBuf = '';
     let stderrBuf = '';
 
@@ -361,28 +783,29 @@ function runAgyPrompt(promptText, chatId) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    activeJob = { kind: 'agy', child, startedAt, label: 'agy', cancelled: false };
+    job.child = child;
+    job.starting = false;
 
     child.stdout.on('data', (c) => { stdoutBuf += c.toString('utf8'); });
     child.stderr.on('data', (c) => { stderrBuf += c.toString('utf8'); });
 
     const heartbeat = setInterval(() => {
-      if (!activeJob || activeJob.child !== child) return;
+      if (activeJobs.agy !== job) return;
       const elapsed = Math.round((Date.now() - startedAt) / 1000);
       editText(chatId, statusMsg.message_id, `[agy] Masih bekerja (${elapsed}s)...`);
     }, 15000);
 
     child.on('error', async (err) => {
       clearInterval(heartbeat);
-      activeJob = null;
+      if (activeJobs.agy === job) activeJobs.agy = null;
       await editText(chatId, statusMsg.message_id, `[agy] Gagal menjalankan agy: ${err.message}`);
       resolve();
     });
 
     child.on('close', async (code) => {
       clearInterval(heartbeat);
-      const wasCancelled = Boolean(activeJob && activeJob.cancelled);
-      activeJob = null;
+      const wasCancelled = Boolean(job.cancelled);
+      if (activeJobs.agy === job) activeJobs.agy = null;
       const elapsed = Math.round((Date.now() - startedAt) / 1000);
 
       if (wasCancelled) {
@@ -409,11 +832,13 @@ function readTraxStats() {
   let nextIndex = 0;
   let totalVotes = 0;
   let totalEmails = 0;
+  let updatedAt = null;
   try {
     if (fs.existsSync(progressPath)) {
       const p = JSON.parse(fs.readFileSync(progressPath, 'utf8'));
       nextIndex = Number(p.next_index || 0);
       totalVotes = Number(p.total_votes_sent || 0);
+      updatedAt = p.updated_at || null;
     }
   } catch { }
   try {
@@ -423,7 +848,8 @@ function readTraxStats() {
     }
   } catch { }
   const remaining = Math.max(0, totalEmails - nextIndex);
-  return { totalVotes, nextIndex, totalEmails, remaining };
+  const maxAvailableVotes = Math.min(TRAX_MAX_VOTES, remaining * TRAX_VARIANTS_PER_EMAIL);
+  return { totalVotes, nextIndex, totalEmails, remaining, maxAvailableVotes, updatedAt };
 }
 
 function buildVoteMenuMarkup() {
@@ -437,13 +863,235 @@ function buildVoteMenuMarkup() {
   };
 }
 
-function buildTraxMenuMarkup() {
+function buildTraxCountStepPayload(traxStats) {
+  const lines = [
+    '📊 Skytrax Survey — Langkah 1/3 (Jumlah Vote)',
+    `Total terkirim: ${traxStats.totalVotes.toLocaleString('id-ID')} votes`,
+    `Sisa email: ${traxStats.remaining.toLocaleString('id-ID')}/${traxStats.totalEmails.toLocaleString('id-ID')} (maks. ${traxStats.maxAvailableVotes.toLocaleString('id-ID')} votes)`,
+    '',
+    `Ketik jumlah vote manual (1 – ${TRAX_MAX_VOTES.toLocaleString('id-ID')}) atau pilih cepat di bawah:`,
+  ];
   return {
-    inline_keyboard: [
-      [{ text: '🚀 10x Trax (1 email)', callback_data: 'run_trax:10' }],
-      [{ text: '⚡ 100x Trax (10 email)', callback_data: 'run_trax:100' }],
-      [{ text: '🔥 1000x Trax (100 email)', callback_data: 'run_trax:1000' }],
-    ],
+    text: lines.join('\n'),
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '100', callback_data: 'trax_wiz:count:100' },
+          { text: '500', callback_data: 'trax_wiz:count:500' },
+          { text: '1.000', callback_data: 'trax_wiz:count:1000' },
+        ],
+        [
+          { text: '2.500', callback_data: 'trax_wiz:count:2500' },
+          { text: '5.000', callback_data: 'trax_wiz:count:5000' },
+          { text: '10.000', callback_data: 'trax_wiz:count:10000' },
+        ],
+        [{ text: '❌ Batal', callback_data: 'trax_wiz:cancel' }],
+      ],
+    },
+  };
+}
+
+function buildTraxDurationStepPayload(count) {
+  const baseEmails = Math.ceil(count / TRAX_VARIANTS_PER_EMAIL);
+  const lines = [
+    '⏱️ Skytrax Survey — Langkah 2/3 (Durasi Voting)',
+    `Jumlah vote dipilih: ${count.toLocaleString('id-ID')} votes (${baseEmails.toLocaleString('id-ID')} base email)`,
+    '',
+    `Ketik durasi voting manual (${TRAX_MIN_HOURS} – ${TRAX_MAX_HOURS} jam, mis. 2 atau 1.5) atau pilih cepat di bawah:`,
+  ];
+  return {
+    text: lines.join('\n'),
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '1 Jam', callback_data: 'trax_wiz:dur:1' },
+          { text: '2 Jam', callback_data: 'trax_wiz:dur:2' },
+          { text: '3 Jam', callback_data: 'trax_wiz:dur:3' },
+        ],
+        [
+          { text: '4 Jam', callback_data: 'trax_wiz:dur:4' },
+          { text: '5 Jam', callback_data: 'trax_wiz:dur:5' },
+        ],
+        [
+          { text: '⬅️ Kembali', callback_data: 'trax_wiz:back_count' },
+          { text: '❌ Batal', callback_data: 'trax_wiz:cancel' },
+        ],
+      ],
+    },
+  };
+}
+
+function buildTraxConfirmStepPayload(count, durationHours, traxStats, ipInfo = null) {
+  const baseEmails = Math.ceil(count / TRAX_VARIANTS_PER_EMAIL);
+  const totalSeconds = durationHours * 3600;
+  const votesPerMin = count / (durationHours * 60);
+  const avgIntervalSec = totalSeconds / count;
+  const etaWib = formatWibTime(Date.now() + totalSeconds * 1000);
+  const intervalText = avgIntervalSec >= 60
+    ? `~${(avgIntervalSec / 60).toFixed(1)} menit/vote`
+    : `~${avgIntervalSec.toFixed(1)} detik/vote`;
+
+  const allowNonId = shouldAllowNonId();
+  let ipLine = '• IP Keluar    : (tidak terdeteksi)';
+  if (ipInfo && ipInfo.ip) {
+    const country = String(ipInfo.country || '?').toUpperCase();
+    const city = ipInfo.city ? ` - ${ipInfo.city}` : '';
+    const isId = country === 'ID';
+    if (isId) {
+      ipLine = `• IP Keluar    : ${ipInfo.ip} (${country}${city}) ✅`;
+    } else if (allowNonId) {
+      ipLine = `• IP Keluar    : ${ipInfo.ip} (${country}${city}) ⚠️ non-ID diizinkan`;
+    } else {
+      ipLine = `• IP Keluar    : ${ipInfo.ip} (${country}${city}) 🚫 BUKAN ID (akan diblokir IP Guard!)`;
+    }
+  } else if (ipInfo && ipInfo.error) {
+    ipLine = `• IP Keluar    : ⚠️ gagal cek cepat (${String(ipInfo.error).slice(0, 40)})`;
+  }
+
+  const lines = [
+    '✅ Konfirmasi Skytrax — Langkah 3/3',
+    '',
+    `• Jumlah Vote  : ${count.toLocaleString('id-ID')} votes`,
+    `• Base Email   : ${baseEmails.toLocaleString('id-ID')} email (sisa: ${traxStats.remaining.toLocaleString('id-ID')})`,
+    `• Durasi       : ${formatDurationHours(durationHours)}`,
+    `• Kecepatan    : ~${votesPerMin.toFixed(1)} vote/menit (${intervalText}, jitter acak ±25%)`,
+    `• Est. Selesai : ~${etaWib}`,
+    ipLine,
+    `• IP Guard     : ${allowNonId ? 'Bypass (--allow-non-id)' : 'Strict IP Indonesia (ID)'}`,
+    TRAX_MAX_CONSECUTIVE_FAIL > 0
+      ? `• Auto-Stop    : jika ${TRAX_MAX_CONSECUTIVE_FAIL}x gagal berturut-turut`
+      : '• Auto-Stop    : nonaktif',
+    '• Update Live  : awal 15 detik, lalu tiap 1 menit (/traxstatus)',
+    '• Background   : tidak memblokir /vote maupun chat agy',
+    '',
+    'Klik Gas untuk mulai atau Kembali untuk ubah pengaturan:',
+  ];
+
+  return {
+    text: lines.join('\n'),
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: '🚀 Gas', callback_data: 'trax_wiz:gas' }],
+        [
+          { text: '⬅️ Kembali', callback_data: 'trax_wiz:back_dur' },
+          { text: '❌ Batal', callback_data: 'trax_wiz:cancel' },
+        ],
+      ],
+    },
+  };
+}
+
+function buildTraxStatusPayload() {
+  const traxStats = readTraxStats();
+  const job = activeJobs.trax;
+  if (!job) {
+    const lines = [
+      '📊 Status Skytrax: IDLE',
+      'Tidak ada proses Skytrax yang sedang berjalan.',
+      '',
+      `Total terkirim (akumulasi): ${traxStats.totalVotes.toLocaleString('id-ID')} votes`,
+      `Sisa email: ${traxStats.remaining.toLocaleString('id-ID')}/${traxStats.totalEmails.toLocaleString('id-ID')}`,
+      traxStats.updatedAt ? `Update terakhir: ${traxStats.updatedAt}` : '',
+    ].filter(Boolean);
+    return {
+      text: lines.join('\n'),
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '🚀 Mulai /trax', callback_data: 'trax_wiz:start' }],
+        ],
+      },
+    };
+  }
+
+  const now = Date.now();
+  const elapsedMs = now - job.startedAt;
+  const total = job.total || job.targetCount || 0;
+  const done = job.done || 0;
+  const ok = job.ok || 0;
+  const fail = job.fail || 0;
+  const durMs = (job.durationHours || 0) * 3600 * 1000;
+  const remainingMs = durMs > 0 ? Math.max(0, durMs - elapsedMs) : 0;
+  const speedPerMin = elapsedMs >= 5000 ? (done / (elapsedMs / 60000)).toFixed(1) : '0.0';
+
+  const lines = [
+    `📊 Status Skytrax: BERJALAN`,
+    `Mode: ${job.label}`,
+    '',
+    `⏱️ Sudah berjalan : ${formatElapsed(elapsedMs)}${durMs > 0 ? ` / ${formatDurationHours(job.durationHours)}` : ''}`,
+    durMs > 0
+      ? `⏳ Est. sisa waktu: ${formatElapsed(remainingMs)} (selesai ~${formatWibTime(job.startedAt + durMs)})`
+      : '',
+    `📨 Submit         : ${done.toLocaleString('id-ID')} / ${total.toLocaleString('id-ID')}`,
+    `📈 Progres        : ${renderProgressBar(done, total)}`,
+    `✅ Berhasil: ${ok.toLocaleString('id-ID')} | ❌ Gagal: ${fail.toLocaleString('id-ID')}`,
+    `⚡ Kecepatan      : ~${speedPerMin} vote/menit`,
+    `🕒 Dicek pukul    : ${formatWibTime(now)}`,
+  ].filter(Boolean);
+
+  return {
+    text: lines.join('\n'),
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '🔄 Refresh', callback_data: 'trax_status:refresh' },
+          { text: '🛑 Stop Trax', callback_data: 'trax_status:stop' },
+        ],
+      ],
+    },
+  };
+}
+
+function stopJobByKind(kind) {
+  const job = activeJobs[kind];
+  if (!job) return null;
+  job.cancelled = true;
+  if (job.child) {
+    try {
+      job.child.kill('SIGTERM');
+    } catch (err) {
+      console.warn(`[stopJob ${kind}]`, err.message);
+    }
+  }
+  return job;
+}
+
+function launchTraxJob(chatId, count, durationHours) {
+  const label = `Skytrax ${count.toLocaleString('id-ID')}x (${formatDurationHours(durationHours)})`;
+  const args = [
+    '--count', String(count),
+    '--duration-hours', String(durationHours),
+    '--max-consecutive-fail', String(TRAX_MAX_CONSECUTIVE_FAIL),
+    '--yes',
+    '--tg',
+  ];
+  if (shouldAllowNonId()) {
+    args.push('--allow-non-id');
+  }
+  spawnPythonTask({
+    kind: 'trax',
+    label,
+    scriptRelPath: path.join('trax', 'submit_survey.py'),
+    args,
+    chatId,
+    meta: { targetCount: count, durationHours },
+  }).catch((err) => console.error('[trax error]', err.message));
+}
+
+async function openTraxWizard(chatId) {
+  const trax = readTraxStats();
+  if (trax.remaining <= 0) {
+    await sendText(chatId, 'Stok email di trax/email.json sudah habis.');
+    return;
+  }
+  const payload = buildTraxCountStepPayload(trax);
+  const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+  traxWizard = {
+    chatId,
+    messageId: sent ? sent.message_id : null,
+    step: 'count',
+    count: null,
+    durationHours: null,
+    expiresAt: Date.now() + TRAX_WIZARD_TTL_MS,
   };
 }
 
@@ -453,9 +1101,10 @@ async function registerBotCommands() {
       commands: [
         { command: 'start', description: 'Buka menu utama SkyVote & Skytrax' },
         { command: 'vote', description: 'Jalankan SkyVote (10 / 100 / 1000)' },
-        { command: 'trax', description: 'Jalankan Skytrax (10 / 100 / 1000)' },
+        { command: 'trax', description: 'Jalankan Skytrax (1-10.000 vote, 1-5 jam)' },
+        { command: 'traxstatus', description: 'Cek progres & durasi Skytrax berjalan' },
         { command: 'target', description: 'Cek kuota & pilih Booster 1-5' },
-        { command: 'status', description: 'Cek proses aktif, target & sisa email' },
+        { command: 'status', description: 'Cek semua proses aktif, target & sisa email' },
         { command: 'stop', description: 'Hentikan proses yang berjalan' },
         { command: 'help', description: 'Tampilkan bantuan & menu' },
       ],
@@ -478,17 +1127,111 @@ async function handleMessage(msg) {
   if (!text) return;
 
   if (!text.startsWith('/')) {
-    if (activeJob) {
-      await sendText(chatId, `Masih ada proses berjalan: ${activeJob.label}. Gunakan /stop jika ingin membatalkan.`);
+    const wiz = getActiveWizard(chatId);
+    if (wiz) {
+      const lower = text.toLowerCase();
+      if (lower === 'batal' || lower === 'cancel') {
+        clearTraxWizard();
+        await sendText(chatId, 'Pengaturan Skytrax dibatalkan.');
+        return;
+      }
+
+      if (wiz.step === 'count') {
+        const count = parseVoteCountInput(text);
+        if (count === null || count < 1 || count > TRAX_MAX_VOTES) {
+          await sendText(
+            chatId,
+            `Input tidak valid. Masukkan angka jumlah vote antara 1 sampai ${TRAX_MAX_VOTES.toLocaleString('id-ID')} (atau ketik "batal").`
+          );
+          return;
+        }
+        const trax = readTraxStats();
+        const neededBase = Math.ceil(count / TRAX_VARIANTS_PER_EMAIL);
+        if (neededBase > trax.remaining) {
+          await sendText(
+            chatId,
+            `Sisa email tidak cukup (${trax.remaining.toLocaleString('id-ID')} email, maks. ${trax.maxAvailableVotes.toLocaleString('id-ID')} votes). Masukkan angka lebih kecil.`
+          );
+          return;
+        }
+        wiz.count = count;
+        wiz.step = 'duration';
+        wiz.expiresAt = Date.now() + TRAX_WIZARD_TTL_MS;
+        const payload = buildTraxDurationStepPayload(count);
+        const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+        wiz.messageId = sent ? sent.message_id : wiz.messageId;
+        return;
+      }
+
+      if (wiz.step === 'duration') {
+        if (lower === 'kembali' || lower === 'back') {
+          const trax = readTraxStats();
+          wiz.step = 'count';
+          wiz.expiresAt = Date.now() + TRAX_WIZARD_TTL_MS;
+          const payload = buildTraxCountStepPayload(trax);
+          const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+          wiz.messageId = sent ? sent.message_id : wiz.messageId;
+          return;
+        }
+        const hours = parseDurationHoursInput(text);
+        if (hours === null || hours < TRAX_MIN_HOURS || hours > TRAX_MAX_HOURS) {
+          await sendText(
+            chatId,
+            `Durasi tidak valid. Masukkan angka antara ${TRAX_MIN_HOURS} sampai ${TRAX_MAX_HOURS} jam (mis. 2 atau 1.5), atau ketik "kembali"/"batal".`
+          );
+          return;
+        }
+        wiz.durationHours = hours;
+        wiz.step = 'confirm';
+        wiz.expiresAt = Date.now() + TRAX_WIZARD_TTL_MS;
+        const trax = readTraxStats();
+        const ipInfo = await checkOutboundIpViaPython();
+        const payload = buildTraxConfirmStepPayload(wiz.count, wiz.durationHours, trax, ipInfo);
+        const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+        wiz.messageId = sent ? sent.message_id : wiz.messageId;
+        return;
+      }
+
+      if (wiz.step === 'confirm') {
+        if (lower === 'kembali' || lower === 'back') {
+          wiz.step = 'duration';
+          wiz.expiresAt = Date.now() + TRAX_WIZARD_TTL_MS;
+          const payload = buildTraxDurationStepPayload(wiz.count);
+          const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+          wiz.messageId = sent ? sent.message_id : wiz.messageId;
+          return;
+        }
+        if (lower === 'gas') {
+          if (activeJobs.trax) {
+            clearTraxWizard();
+            await sendText(chatId, `Skytrax masih berjalan: ${activeJobs.trax.label}. Cek /traxstatus atau /stop trax.`);
+            return;
+          }
+          const { count, durationHours } = wiz;
+          clearTraxWizard();
+          launchTraxJob(chatId, count, durationHours);
+          return;
+        }
+        await sendText(chatId, 'Klik tombol 🚀 Gas, ⬅️ Kembali, atau ❌ Batal (atau ketik "gas" / "kembali" / "batal").');
+        return;
+      }
+    }
+
+    if (activeJobs.agy) {
+      await sendText(chatId, `Masih ada proses agy berjalan. Gunakan /stop agy jika ingin membatalkan.`);
       return;
     }
     runAgyPrompt(text, chatId).catch((err) => console.error('[agy error]', err.message));
     return;
   }
 
+  // Command baru membatalkan wizard yang menggantung
+  clearTraxWizard();
+
   const parts = text.split(/\s+/);
   const cmd = parts[0].split('@')[0].toLowerCase();
   const arg = parts[1] || '';
+  const arg2 = parts[2] || '';
   const argRest = parts.slice(1).join(' ').trim();
 
   if (cmd === '/start' || cmd === '/help') {
@@ -502,10 +1245,11 @@ async function handleMessage(msg) {
         '',
         'Command:',
         '/vote — Pilih & jalankan SkyVote (10 / 100 / 1000)',
-        '/trax — Pilih & jalankan Skytrax (10 / 100 / 1000)',
+        '/trax — Jalankan Skytrax (input manual 1–10.000 vote & 1–5 jam)',
+        '/traxstatus — Pantau durasi berjalan & progres Skytrax',
         '/target — Cek kuota & pilih Booster 1–5',
-        '/status — Cek proses aktif, target & sisa email',
-        '/stop — Hentikan proses berjalan',
+        '/status — Cek semua proses aktif, target & sisa email',
+        '/stop — Hentikan proses berjalan (/stop trax|vote|agy)',
         '',
         'Chat biasa (tanpa "/") langsung diteruskan ke agy.',
       ].join('\n')
@@ -526,32 +1270,82 @@ async function handleMessage(msg) {
     return;
   }
 
+  if (cmd === '/traxstatus') {
+    const payload = buildTraxStatusPayload();
+    await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+    return;
+  }
+
   if (cmd === '/status') {
     const trax = readTraxStats();
-    const jobText = activeJob
-      ? `Aktif: ${activeJob.label} (${Math.round((Date.now() - activeJob.startedAt) / 1000)}s)`
+    const running = getRunningJobs();
+    const jobText = running.length > 0
+      ? running
+        .map(([kind, job]) => {
+          const prog = kind === 'trax' && job.total > 0
+            ? ` | ${job.done.toLocaleString('id-ID')}/${job.total.toLocaleString('id-ID')}`
+            : '';
+          return `• [${kind}] ${job.label} (${formatElapsed(Date.now() - job.startedAt)}${prog})`;
+        })
+        .join('\n')
       : 'Tidak ada proses berjalan.';
     await sendText(
       chatId,
-      `${jobText}\nTarget SkyVote: ${state.targetNama}\nSkytrax: ${trax.totalVotes.toLocaleString('id-ID')} votes | Sisa email: ${trax.remaining.toLocaleString('id-ID')}`
+      [
+        running.length > 0 ? 'Proses aktif:' : '',
+        jobText,
+        '',
+        `Target SkyVote: ${state.targetNama}`,
+        `Skytrax: ${trax.totalVotes.toLocaleString('id-ID')} votes | Sisa email: ${trax.remaining.toLocaleString('id-ID')}`,
+      ].filter((v, idx, arr) => v !== '' || (idx > 0 && arr[idx - 1] !== '')).join('\n')
     );
     return;
   }
 
   if (cmd === '/stop') {
-    if (!activeJob || !activeJob.child) {
+    const targetKind = arg.toLowerCase();
+    const running = getRunningJobs();
+    if (running.length === 0) {
       await sendText(chatId, 'Tidak ada proses yang sedang berjalan.');
       return;
     }
-    activeJob.cancelled = true;
-    activeJob.child.kill('SIGTERM');
-    await sendText(chatId, `Menghentikan ${activeJob.label}...`);
+    if (targetKind === 'all') {
+      const stopped = [];
+      for (const [k] of running) {
+        const j = stopJobByKind(k);
+        if (j) stopped.push(j.label);
+      }
+      await sendText(chatId, `Menghentikan semua proses: ${stopped.join(', ')}...`);
+      return;
+    }
+    if (['trax', 'vote', 'agy'].includes(targetKind)) {
+      const j = stopJobByKind(targetKind);
+      if (!j) {
+        await sendText(chatId, `Tidak ada proses ${targetKind} yang sedang berjalan.`);
+        return;
+      }
+      await sendText(chatId, `Menghentikan ${j.label}...`);
+      return;
+    }
+    if (running.length === 1) {
+      const [onlyKind] = running[0];
+      const j = stopJobByKind(onlyKind);
+      await sendText(chatId, `Menghentikan ${j.label}...`);
+      return;
+    }
+    const rows = running.map(([k, j]) => [
+      { text: `🛑 Stop ${j.label}`, callback_data: `stop_job:${k}` },
+    ]);
+    rows.push([{ text: '🛑 Stop Semua', callback_data: 'stop_job:all' }]);
+    await sendText(chatId, 'Ada beberapa proses aktif. Pilih mana yang ingin dihentikan:', {
+      reply_markup: { inline_keyboard: rows },
+    });
     return;
   }
 
   if (cmd === '/vote') {
-    if (activeJob) {
-      await sendText(chatId, `Masih ada proses berjalan: ${activeJob.label}. Gunakan /stop terlebih dahulu.`);
+    if (activeJobs.vote) {
+      await sendText(chatId, `Masih ada proses SkyVote berjalan: ${activeJobs.vote.label}. Gunakan /stop vote terlebih dahulu.`);
       return;
     }
     if (!arg) {
@@ -578,31 +1372,63 @@ async function handleMessage(msg) {
   }
 
   if (cmd === '/trax') {
-    if (activeJob) {
-      await sendText(chatId, `Masih ada proses berjalan: ${activeJob.label}. Gunakan /stop terlebih dahulu.`);
-      return;
-    }
-    const trax = readTraxStats();
-    if (!arg) {
+    if (activeJobs.trax) {
+      const payload = buildTraxStatusPayload();
       await sendText(
         chatId,
-        `Pilih jumlah Skytrax Survey:\nTotal terkirim: ${trax.totalVotes.toLocaleString('id-ID')} votes\nSisa email: ${trax.remaining.toLocaleString('id-ID')}/${trax.totalEmails.toLocaleString('id-ID')}`,
-        { reply_markup: buildTraxMenuMarkup() }
+        `Skytrax masih berjalan. Pantau di bawah atau hentikan terlebih dahulu:\n\n${payload.text}`,
+        { reply_markup: payload.reply_markup }
       );
       return;
     }
-    const count = Number(arg);
-    if (![10, 100, 1000].includes(count)) {
-      await sendText(chatId, 'Gunakan: /trax 10, /trax 100, atau /trax 1000');
+
+    if (!arg) {
+      await openTraxWizard(chatId);
       return;
     }
-    spawnPythonTask({
-      kind: 'trax',
-      label: `Skytrax ${count}x`,
-      scriptRelPath: path.join('trax', 'submit_survey.py'),
-      args: ['--mode', String(count), '--yes', '--allow-non-id', '--tg'],
+
+    const count = parseVoteCountInput(arg);
+    if (count === null || count < 1 || count > TRAX_MAX_VOTES) {
+      await sendText(chatId, `Jumlah vote harus angka 1 – ${TRAX_MAX_VOTES.toLocaleString('id-ID')}. Contoh: /trax atau /trax 2500 4`);
+      return;
+    }
+    const trax = readTraxStats();
+    if (Math.ceil(count / TRAX_VARIANTS_PER_EMAIL) > trax.remaining) {
+      await sendText(chatId, `Sisa email tidak cukup (maks. ${trax.maxAvailableVotes.toLocaleString('id-ID')} votes).`);
+      return;
+    }
+
+    if (!arg2) {
+      const payload = buildTraxDurationStepPayload(count);
+      const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+      traxWizard = {
+        chatId,
+        messageId: sent ? sent.message_id : null,
+        step: 'duration',
+        count,
+        durationHours: null,
+        expiresAt: Date.now() + TRAX_WIZARD_TTL_MS,
+      };
+      return;
+    }
+
+    const hours = parseDurationHoursInput(arg2);
+    if (hours === null || hours < TRAX_MIN_HOURS || hours > TRAX_MAX_HOURS) {
+      await sendText(chatId, `Durasi harus antara ${TRAX_MIN_HOURS} – ${TRAX_MAX_HOURS} jam. Contoh: /trax 2500 4`);
+      return;
+    }
+
+    const ipInfo = await checkOutboundIpViaPython();
+    const payload = buildTraxConfirmStepPayload(count, hours, trax, ipInfo);
+    const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+    traxWizard = {
       chatId,
-    }).catch((err) => console.error('[trax error]', err.message));
+      messageId: sent ? sent.message_id : null,
+      step: 'confirm',
+      count,
+      durationHours: hours,
+      expiresAt: Date.now() + TRAX_WIZARD_TTL_MS,
+    };
     return;
   }
 
@@ -619,6 +1445,7 @@ async function handleCallbackQuery(cb) {
   }
   const data = String(cb.data || '');
   const chatId = cb.message && cb.message.chat ? cb.message.chat.id : ALLOWED_USER_ID;
+  const msgId = cb.message ? cb.message.message_id : null;
 
   if (data.startsWith('set_target:')) {
     const newTarget = data.slice('set_target:'.length).trim();
@@ -628,22 +1455,10 @@ async function handleCallbackQuery(cb) {
       try {
         await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Target diubah ke ${newTarget}` });
       } catch { }
-      if (cb.message && cb.message.chat) {
+      if (msgId) {
         const statusData = await fetchBoosterStatuses();
         const menu = buildTargetMenuPayload(statusData);
-        try {
-          await tgCall('editMessageText', {
-            chat_id: chatId,
-            message_id: cb.message.message_id,
-            text: menu.text,
-            reply_markup: menu.reply_markup,
-            disable_web_page_preview: true,
-          });
-        } catch (err) {
-          if (!String(err.message).includes('message is not modified')) {
-            console.warn('[CB editMessageText]', err.message);
-          }
-        }
+        await editText(chatId, msgId, menu.text, { reply_markup: menu.reply_markup });
       }
     }
     return;
@@ -651,11 +1466,11 @@ async function handleCallbackQuery(cb) {
 
   if (data.startsWith('run_vote:')) {
     const count = Number(data.slice('run_vote:'.length));
-    if (activeJob) {
+    if (activeJobs.vote) {
       try {
         await tgCall('answerCallbackQuery', {
           callback_query_id: cb.id,
-          text: `Masih ada proses berjalan: ${activeJob.label}`,
+          text: `Masih ada SkyVote berjalan: ${activeJobs.vote.label}`,
           show_alert: true,
         });
       } catch { }
@@ -676,29 +1491,299 @@ async function handleCallbackQuery(cb) {
     return;
   }
 
-  if (data.startsWith('run_trax:')) {
-    const count = Number(data.slice('run_trax:'.length));
-    if (activeJob) {
+  if (data === 'trax_wiz:start') {
+    if (activeJobs.trax) {
       try {
         await tgCall('answerCallbackQuery', {
           callback_query_id: cb.id,
-          text: `Masih ada proses berjalan: ${activeJob.label}`,
+          text: `Skytrax masih berjalan: ${activeJobs.trax.label}`,
           show_alert: true,
         });
       } catch { }
       return;
     }
-    if ([10, 100, 1000].includes(count)) {
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id });
+    } catch { }
+    await openTraxWizard(chatId);
+    return;
+  }
+
+  if (data === 'trax_wiz:cancel') {
+    clearTraxWizard();
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Dibatalkan.' });
+    } catch { }
+    if (msgId) {
+      await editText(chatId, msgId, '❌ Pengaturan Skytrax dibatalkan.');
+    }
+    return;
+  }
+
+  if (data.startsWith('trax_wiz:count:')) {
+    const count = Number(data.slice('trax_wiz:count:'.length));
+    if (activeJobs.trax) {
       try {
-        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Memulai Skytrax ${count}x...` });
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Skytrax sedang berjalan.', show_alert: true });
       } catch { }
-      spawnPythonTask({
-        kind: 'trax',
-        label: `Skytrax ${count}x`,
-        scriptRelPath: path.join('trax', 'submit_survey.py'),
-        args: ['--mode', String(count), '--yes', '--allow-non-id', '--tg'],
+      return;
+    }
+    const trax = readTraxStats();
+    if (!Number.isInteger(count) || count < 1 || count > TRAX_MAX_VOTES) {
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Jumlah vote tidak valid.', show_alert: true });
+      } catch { }
+      return;
+    }
+    if (Math.ceil(count / TRAX_VARIANTS_PER_EMAIL) > trax.remaining) {
+      try {
+        await tgCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: `Sisa email tidak cukup (maks. ${trax.maxAvailableVotes} votes).`,
+          show_alert: true,
+        });
+      } catch { }
+      return;
+    }
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Dipilih: ${count.toLocaleString('id-ID')} votes` });
+    } catch { }
+    const payload = buildTraxDurationStepPayload(count);
+    traxWizard = {
+      chatId,
+      messageId: msgId,
+      step: 'duration',
+      count,
+      durationHours: null,
+      expiresAt: Date.now() + TRAX_WIZARD_TTL_MS,
+    };
+    if (msgId) {
+      await editText(chatId, msgId, payload.text, { reply_markup: payload.reply_markup });
+    } else {
+      const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+      traxWizard.messageId = sent ? sent.message_id : null;
+    }
+    return;
+  }
+
+  if (data === 'trax_wiz:back_count') {
+    const trax = readTraxStats();
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Kembali ke input jumlah vote' });
+    } catch { }
+    const payload = buildTraxCountStepPayload(trax);
+    traxWizard = {
+      chatId,
+      messageId: msgId,
+      step: 'count',
+      count: null,
+      durationHours: null,
+      expiresAt: Date.now() + TRAX_WIZARD_TTL_MS,
+    };
+    if (msgId) {
+      await editText(chatId, msgId, payload.text, { reply_markup: payload.reply_markup });
+    }
+    return;
+  }
+
+  if (data.startsWith('trax_wiz:dur:')) {
+    const wiz = getActiveWizard(chatId);
+    if (!wiz || !wiz.count) {
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Sesi wizard habis. Ketik /trax lagi.', show_alert: true });
+      } catch { }
+      return;
+    }
+    const hours = Number(data.slice('trax_wiz:dur:'.length));
+    if (!Number.isFinite(hours) || hours < TRAX_MIN_HOURS || hours > TRAX_MAX_HOURS) {
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Durasi tidak valid.', show_alert: true });
+      } catch { }
+      return;
+    }
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Durasi: ${formatDurationHours(hours)} (mengecek IP...)` });
+    } catch { }
+    wiz.durationHours = hours;
+    wiz.step = 'confirm';
+    wiz.expiresAt = Date.now() + TRAX_WIZARD_TTL_MS;
+    const trax = readTraxStats();
+    const ipInfo = await checkOutboundIpViaPython();
+    const payload = buildTraxConfirmStepPayload(wiz.count, wiz.durationHours, trax, ipInfo);
+    if (msgId) {
+      await editText(chatId, msgId, payload.text, { reply_markup: payload.reply_markup });
+    } else {
+      const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+      wiz.messageId = sent ? sent.message_id : wiz.messageId;
+    }
+    return;
+  }
+
+  if (data === 'trax_wiz:back_dur') {
+    const wiz = getActiveWizard(chatId);
+    if (!wiz || !wiz.count) {
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Sesi wizard habis. Ketik /trax lagi.', show_alert: true });
+      } catch { }
+      return;
+    }
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Kembali ke pilihan durasi' });
+    } catch { }
+    wiz.step = 'duration';
+    wiz.expiresAt = Date.now() + TRAX_WIZARD_TTL_MS;
+    const payload = buildTraxDurationStepPayload(wiz.count);
+    if (msgId) {
+      await editText(chatId, msgId, payload.text, { reply_markup: payload.reply_markup });
+    }
+    return;
+  }
+
+  if (data === 'trax_wiz:gas') {
+    const wiz = getActiveWizard(chatId);
+    if (!wiz || !wiz.count || !wiz.durationHours) {
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Sesi konfirmasi habis. Ketik /trax lagi.', show_alert: true });
+      } catch { }
+      return;
+    }
+    if (activeJobs.trax) {
+      clearTraxWizard();
+      try {
+        await tgCall('answerCallbackQuery', {
+          callback_query_id: cb.id,
+          text: `Skytrax masih berjalan: ${activeJobs.trax.label}`,
+          show_alert: true,
+        });
+      } catch { }
+      return;
+    }
+    const { count, durationHours } = wiz;
+    clearTraxWizard();
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Gas! Memulai ${count.toLocaleString('id-ID')} votes...` });
+    } catch { }
+    if (msgId) {
+      await editText(
         chatId,
-      }).catch((err) => console.error('[trax error]', err.message));
+        msgId,
+        `🚀 Skytrax dikonfirmasi: ${count.toLocaleString('id-ID')} votes dalam ${formatDurationHours(durationHours)}.\nPantau progres kapan saja lewat /traxstatus.`
+      );
+    }
+    launchTraxJob(chatId, count, durationHours);
+    return;
+  }
+
+  if (data === 'trax_resume:dismiss') {
+    clearTraxRunState();
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Sesi tertunda diabaikan.' });
+    } catch { }
+    if (msgId) {
+      await editText(chatId, msgId, '🗑️ Sesi Skytrax tertunda diabaikan.');
+    }
+    return;
+  }
+
+  if (data === 'trax_resume:confirm') {
+    if (activeJobs.trax) {
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Skytrax sedang berjalan.', show_alert: true });
+      } catch { }
+      return;
+    }
+    const saved = loadTraxRunState();
+    const plan = computeResumePlan(saved);
+    if (!plan) {
+      clearTraxRunState();
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Tidak ada sesi tertunda.', show_alert: true });
+      } catch { }
+      return;
+    }
+    const trax = readTraxStats();
+    const resumeCount = Math.min(plan.remainingVotes, trax.maxAvailableVotes);
+    if (resumeCount < 1) {
+      clearTraxRunState();
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Stok email habis.', show_alert: true });
+      } catch { }
+      return;
+    }
+    clearTraxRunState();
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Menyiapkan konfirmasi lanjutan...' });
+    } catch { }
+    const ipInfo = await checkOutboundIpViaPython();
+    const payload = buildTraxConfirmStepPayload(resumeCount, plan.remainingHours, trax, ipInfo);
+    traxWizard = {
+      chatId,
+      messageId: msgId,
+      step: 'confirm',
+      count: resumeCount,
+      durationHours: plan.remainingHours,
+      expiresAt: Date.now() + TRAX_WIZARD_TTL_MS,
+    };
+    if (msgId) {
+      await editText(chatId, msgId, payload.text, { reply_markup: payload.reply_markup });
+    } else {
+      const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+      traxWizard.messageId = sent ? sent.message_id : null;
+    }
+    return;
+  }
+
+  if (data === 'trax_status:refresh') {
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Diperbarui' });
+    } catch { }
+    const payload = buildTraxStatusPayload();
+    if (msgId) {
+      await editText(chatId, msgId, payload.text, { reply_markup: payload.reply_markup });
+    } else {
+      await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
+    }
+    return;
+  }
+
+  if (data === 'trax_status:stop') {
+    const j = stopJobByKind('trax');
+    if (!j) {
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Skytrax sudah tidak berjalan.' });
+      } catch { }
+      return;
+    }
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Menghentikan ${j.label}...` });
+    } catch { }
+    await sendText(chatId, `Menghentikan ${j.label} (menyimpan checkpoint)...`);
+    return;
+  }
+
+  if (data.startsWith('stop_job:')) {
+    const target = data.slice('stop_job:'.length);
+    if (target === 'all') {
+      const running = getRunningJobs();
+      const stopped = [];
+      for (const [k] of running) {
+        const j = stopJobByKind(k);
+        if (j) stopped.push(j.label);
+      }
+      try {
+        await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: stopped.length ? 'Menghentikan semua...' : 'Tidak ada proses.' });
+      } catch { }
+      if (stopped.length) {
+        await sendText(chatId, `Menghentikan semua proses: ${stopped.join(', ')}...`);
+      }
+      return;
+    }
+    const j = stopJobByKind(target);
+    try {
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: j ? `Menghentikan ${j.label}...` : 'Sudah berhenti.' });
+    } catch { }
+    if (j) {
+      await sendText(chatId, `Menghentikan ${j.label}...`);
     }
     return;
   }
@@ -717,32 +1802,55 @@ async function handleCallbackQuery(cb) {
     try {
       await tgCall('answerCallbackQuery', { callback_query_id: cb.id });
     } catch { }
-    const jobText = activeJob
-      ? `Aktif: ${activeJob.label} (${Math.round((Date.now() - activeJob.startedAt) / 1000)}s)`
+    const running = getRunningJobs();
+    const jobText = running.length > 0
+      ? running.map(([k, j]) => `• [${k}] ${j.label} (${formatElapsed(Date.now() - j.startedAt)})`).join('\n')
       : 'Tidak ada proses berjalan.';
     await sendText(chatId, `${jobText}\nTarget SkyVote: ${state.targetNama}`);
     return;
   }
 
   if (data === 'menu:stop') {
-    if (!activeJob || !activeJob.child) {
+    const running = getRunningJobs();
+    if (running.length === 0) {
       try {
         await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Tidak ada proses berjalan.' });
       } catch { }
       return;
     }
-    activeJob.cancelled = true;
-    activeJob.child.kill('SIGTERM');
+    const stopped = [];
+    for (const [k] of running) {
+      const j = stopJobByKind(k);
+      if (j) stopped.push(j.label);
+    }
     try {
-      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Menghentikan ${activeJob.label}...` });
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Menghentikan ${stopped.join(', ')}...` });
     } catch { }
-    await sendText(chatId, `Menghentikan ${activeJob.label}...`);
+    await sendText(chatId, `Menghentikan ${stopped.join(', ')}...`);
+  }
+}
+
+async function checkPendingTraxResumeOnStartup() {
+  const saved = loadTraxRunState();
+  const plan = computeResumePlan(saved);
+  if (!plan) {
+    if (saved) clearTraxRunState();
+    return;
+  }
+  const resumePrompt = buildTraxResumePromptPayload(plan);
+  try {
+    await sendText(plan.chatId || ALLOWED_USER_ID, resumePrompt.text, {
+      reply_markup: resumePrompt.reply_markup,
+    });
+  } catch (err) {
+    console.warn('[Startup resume notify]', err.message);
   }
 }
 
 async function pollLoop() {
   console.log(`[sky7asli] Bot aktif. Dir: ${BOTSKYTRAX_DIR}`);
   await registerBotCommands();
+  await checkPendingTraxResumeOnStartup();
   while (true) {
     try {
       const updates = await tgCall('getUpdates', {
