@@ -3,7 +3,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn, execFile } = require('child_process');
+const { spawn } = require('child_process');
 
 function loadEnvFile(envPath) {
   if (!fs.existsSync(envPath)) return;
@@ -62,36 +62,6 @@ const VOTE_HEARTBEAT_MS = 2500;
 const TRAX_MAX_CONSECUTIVE_FAIL = Number.isFinite(Number(process.env.TRAX_MAX_CONSECUTIVE_FAIL))
   ? Math.max(0, Number(process.env.TRAX_MAX_CONSECUTIVE_FAIL))
   : 20;
-
-function shouldAllowNonId() {
-  const raw = (process.env.TRAX_ALLOW_NON_ID || '').trim().toLowerCase();
-  if (raw) {
-    return ['1', 'true', 'yes', 'on'].includes(raw);
-  }
-  return !(process.env.SKY_PROXY || '').trim();
-}
-
-function checkOutboundIpViaPython(timeoutMs = 7000) {
-  return new Promise((resolve) => {
-    const guardPath = path.join(BOTSKYTRAX_DIR, 'proxy_guard.py');
-    execFile(
-      PYTHON_BIN,
-      [guardPath, '--allow-non-id'],
-      { cwd: BOTSKYTRAX_DIR, timeout: timeoutMs },
-      (err, stdout) => {
-        const out = String(stdout || '').trim();
-        if (out) {
-          try {
-            const parsed = JSON.parse(out.split(/\r?\n/).pop());
-            resolve(parsed);
-            return;
-          } catch { }
-        }
-        resolve({ error: err ? err.message : 'Gagal membaca output proxy_guard.py' });
-      }
-    );
-  });
-}
 
 function loadTraxRunState() {
   try {
@@ -165,7 +135,7 @@ function buildTraxResumePromptPayload(plan) {
     `Progres  : ${plan.done.toLocaleString('id-ID')} / ${plan.targetCount.toLocaleString('id-ID')} (Berhasil: ${plan.ok.toLocaleString('id-ID')}, Gagal: ${plan.fail.toLocaleString('id-ID')})`,
     `Sisa     : ${plan.remainingVotes.toLocaleString('id-ID')} votes (estimasi durasi: ${formatDurationHours(plan.remainingHours)})`,
     '',
-    'Mau lanjutkan sisa vote ini? (Akan masuk ke layar konfirmasi dulu agar bisa cek IP / ubah jam)',
+    'Mau lanjutkan sisa vote ini? (Akan masuk ke layar konfirmasi dulu agar bisa cek/ubah jam)',
   ];
   return {
     text: lines.join('\n'),
@@ -921,7 +891,7 @@ function buildTraxDurationStepPayload(count) {
   };
 }
 
-function buildTraxConfirmStepPayload(count, durationHours, traxStats, ipInfo = null) {
+function buildTraxConfirmStepPayload(count, durationHours, traxStats) {
   const baseEmails = Math.ceil(count / TRAX_VARIANTS_PER_EMAIL);
   const totalSeconds = durationHours * 3600;
   const votesPerMin = count / (durationHours * 60);
@@ -931,23 +901,6 @@ function buildTraxConfirmStepPayload(count, durationHours, traxStats, ipInfo = n
     ? `~${(avgIntervalSec / 60).toFixed(1)} menit/vote`
     : `~${avgIntervalSec.toFixed(1)} detik/vote`;
 
-  const allowNonId = shouldAllowNonId();
-  let ipLine = '• IP Keluar    : (tidak terdeteksi)';
-  if (ipInfo && ipInfo.ip) {
-    const country = String(ipInfo.country || '?').toUpperCase();
-    const city = ipInfo.city ? ` - ${ipInfo.city}` : '';
-    const isId = country === 'ID';
-    if (isId) {
-      ipLine = `• IP Keluar    : ${ipInfo.ip} (${country}${city}) ✅`;
-    } else if (allowNonId) {
-      ipLine = `• IP Keluar    : ${ipInfo.ip} (${country}${city}) ⚠️ non-ID diizinkan`;
-    } else {
-      ipLine = `• IP Keluar    : ${ipInfo.ip} (${country}${city}) 🚫 BUKAN ID (akan diblokir IP Guard!)`;
-    }
-  } else if (ipInfo && ipInfo.error) {
-    ipLine = `• IP Keluar    : ⚠️ gagal cek cepat (${String(ipInfo.error).slice(0, 40)})`;
-  }
-
   const lines = [
     '✅ Konfirmasi Skytrax — Langkah 3/3',
     '',
@@ -956,8 +909,6 @@ function buildTraxConfirmStepPayload(count, durationHours, traxStats, ipInfo = n
     `• Durasi       : ${formatDurationHours(durationHours)}`,
     `• Kecepatan    : ~${votesPerMin.toFixed(1)} vote/menit (${intervalText}, jitter acak ±25%)`,
     `• Est. Selesai : ~${etaWib}`,
-    ipLine,
-    `• IP Guard     : ${allowNonId ? 'Bypass (--allow-non-id)' : 'Strict IP Indonesia (ID)'}`,
     TRAX_MAX_CONSECUTIVE_FAIL > 0
       ? `• Auto-Stop    : jika ${TRAX_MAX_CONSECUTIVE_FAIL}x gagal berturut-turut`
       : '• Auto-Stop    : nonaktif',
@@ -1062,11 +1013,9 @@ function launchTraxJob(chatId, count, durationHours) {
     '--duration-hours', String(durationHours),
     '--max-consecutive-fail', String(TRAX_MAX_CONSECUTIVE_FAIL),
     '--yes',
+    '--allow-non-id',
     '--tg',
   ];
-  if (shouldAllowNonId()) {
-    args.push('--allow-non-id');
-  }
   spawnPythonTask({
     kind: 'trax',
     label,
@@ -1185,8 +1134,7 @@ async function handleMessage(msg) {
         wiz.step = 'confirm';
         wiz.expiresAt = Date.now() + TRAX_WIZARD_TTL_MS;
         const trax = readTraxStats();
-        const ipInfo = await checkOutboundIpViaPython();
-        const payload = buildTraxConfirmStepPayload(wiz.count, wiz.durationHours, trax, ipInfo);
+        const payload = buildTraxConfirmStepPayload(wiz.count, wiz.durationHours, trax);
         const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
         wiz.messageId = sent ? sent.message_id : wiz.messageId;
         return;
@@ -1418,8 +1366,7 @@ async function handleMessage(msg) {
       return;
     }
 
-    const ipInfo = await checkOutboundIpViaPython();
-    const payload = buildTraxConfirmStepPayload(count, hours, trax, ipInfo);
+    const payload = buildTraxConfirmStepPayload(count, hours, trax);
     const sent = await sendText(chatId, payload.text, { reply_markup: payload.reply_markup });
     traxWizard = {
       chatId,
@@ -1602,14 +1549,13 @@ async function handleCallbackQuery(cb) {
       return;
     }
     try {
-      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Durasi: ${formatDurationHours(hours)} (mengecek IP...)` });
+      await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: `Durasi: ${formatDurationHours(hours)}` });
     } catch { }
     wiz.durationHours = hours;
     wiz.step = 'confirm';
     wiz.expiresAt = Date.now() + TRAX_WIZARD_TTL_MS;
     const trax = readTraxStats();
-    const ipInfo = await checkOutboundIpViaPython();
-    const payload = buildTraxConfirmStepPayload(wiz.count, wiz.durationHours, trax, ipInfo);
+    const payload = buildTraxConfirmStepPayload(wiz.count, wiz.durationHours, trax);
     if (msgId) {
       await editText(chatId, msgId, payload.text, { reply_markup: payload.reply_markup });
     } else {
@@ -1714,8 +1660,7 @@ async function handleCallbackQuery(cb) {
     try {
       await tgCall('answerCallbackQuery', { callback_query_id: cb.id, text: 'Menyiapkan konfirmasi lanjutan...' });
     } catch { }
-    const ipInfo = await checkOutboundIpViaPython();
-    const payload = buildTraxConfirmStepPayload(resumeCount, plan.remainingHours, trax, ipInfo);
+    const payload = buildTraxConfirmStepPayload(resumeCount, plan.remainingHours, trax);
     traxWizard = {
       chatId,
       messageId: msgId,

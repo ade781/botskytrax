@@ -1402,10 +1402,6 @@ def execute_menu_mode(
     run_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Menjalankan pengiriman survei (preset atau kustom + durasi) dengan validasi & checkpoint."""
-    ip_info = verify_indonesian_ip(allow_non_id=allow_non_id)
-    if not tg_mode:
-        print(f" {GREEN}[IP GUARD] OK -> {ip_info.get('ip')} ({ip_info.get('country')} - {ip_info.get('city')}){RESET}")
-
     next_idx = progress.get("next_index", 0)
     total_available = len(all_emails)
 
